@@ -1,0 +1,170 @@
+﻿using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+using SkiaSharp;
+using WarehouseGridSimulation.Core.App;
+using WarehouseGridSimulation.Core.Engine;
+using WarehouseGridSimulation.Skia.Controls;
+using WarehouseGridSimulation.Skia.Rendering;
+using WarehouseGridSimulation.Skia.UI;
+
+namespace WarehouseGridSimulation.Skia.Forms
+{
+    /// <summary>
+    /// 承载窗口生命周期并将交互状态委托给仿真界面协调器。
+    /// </summary>
+    public sealed partial class MainForm : Form
+    {
+        private bool _firstLayout = true;
+        private readonly SimulationApp _app;
+        private readonly SimulationUiController _uiController;
+        private readonly SkiaWarehouseRenderer _renderer;
+        private readonly ViewportController _viewport;
+        private readonly Timer _renderTimer;
+        private readonly Stopwatch _stopwatch;
+
+        private SkiaCanvasControl _skiaCanvas;
+        private double _lastPaintSeconds = -1.0;
+        private double _averageFrameSeconds;
+        private float _renderFps;
+
+        public MainForm()
+        {
+            // 组合窗口、交互协调器和渲染基础设施。
+            _app = new SimulationApp();
+            _renderer = new SkiaWarehouseRenderer();
+            _viewport = new ViewportController();
+
+            Text = "仓储多机器人 RCS 调度仿真系统 (SkiaSharp 矢量渲染)";
+            Size = new Size(1260, 840);
+            StartPosition = FormStartPosition.CenterScreen;
+            MinimumSize = new Size(960, 640);
+            DoubleBuffered = true;
+            BackColor = Color.FromArgb(240, 244, 248);
+            KeyPreview = true;
+
+            InitializeControls();
+            var viewAdapter = new WinFormsSimulationViewAdapter(this, _lblTargetInfo, _btnStartNavigation, _cmbAlgorithm, _lblMultiInfo);
+            _uiController = new SimulationUiController(_app, viewAdapter, viewAdapter, viewAdapter);
+            if (_cmbMultiAlgorithm != null)
+            {
+                _cmbMultiAlgorithm.DisplayMember = "Name";
+                _cmbMultiAlgorithm.ValueMember = "Id";
+                _cmbMultiAlgorithm.DataSource = WarehouseGridSimulation.Core.Planning.MultiAgentPlannerRegistry.GetAll().ToList();
+            }
+            _app.SetBackgroundWorkerEnabled(true);
+
+            _stopwatch = Stopwatch.StartNew();
+            _renderTimer = new Timer { Interval = 16 };
+            _renderTimer.Tick += OnRenderTimerTick;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            // 窗体显示后居中地图并启动刷新计时器。
+            base.OnShown(e);
+            CenterGridInView();
+            _skiaCanvas?.Focus();
+            _renderTimer.Start();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            // 释放窗口、渲染器和仿真资源。
+            if (disposing)
+            {
+                _renderTimer?.Dispose();
+                _uiController?.Dispose();
+                _renderer?.Dispose();
+                _app?.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            // 窗口尺寸改变后重建工具栏并完成首次地图居中。
+            base.OnResize(e);
+            if (_app == null) return;
+            if (_firstLayout && ClientSize.Width > 100 && ClientSize.Height > 100)
+            {
+                CenterGridInView();
+                _firstLayout = false;
+            }
+        }
+
+        private void CenterGridInView()
+        {
+            // 将当前地图居中显示在可用绘图视口。
+            if (_app.CurrentMap == null) return;
+            _viewport.CenterGridInView(ClientSize.Width, ClientSize.Height, _app.CurrentMap.Width, _app.CurrentMap.Height);
+        }
+
+        private void OnRenderTimerTick(object sender, EventArgs e)
+        {
+            // 推进界面交互状态并请求下一帧窗口重绘。
+            _uiController.MaintainFrameState();
+            UpdateManualControlButtons();
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void OnPaintSkiaSurface(SKCanvas canvas, int width, int height)
+        {
+            // 将最新仿真快照渲染到 Skia 绘图表面。
+            var snapshot = _app.CurrentSnapshot;
+            double paintSeconds = _stopwatch.Elapsed.TotalSeconds;
+            if (_lastPaintSeconds >= 0 && paintSeconds > _lastPaintSeconds)
+            {
+                double frameSeconds = paintSeconds - _lastPaintSeconds;
+                _averageFrameSeconds = _averageFrameSeconds == 0
+                    ? frameSeconds
+                    : _averageFrameSeconds * 0.9 + frameSeconds * 0.1;
+                _renderFps = (float)(1.0 / _averageFrameSeconds);
+            }
+            _lastPaintSeconds = paintSeconds;
+
+            float interpolationAlpha = CalculateInterpolationAlpha(snapshot);
+            _renderer.Render(
+                canvas,
+                width,
+                height,
+                _app.CurrentMap,
+                snapshot,
+                _viewport.OffsetX,
+                _viewport.OffsetY,
+                _viewport.Scale,
+                ViewportController.BaseCellPixels,
+                _uiController.CurrentMode,
+                _uiController.SelectedTarget,
+                _chkShowPathChecked,
+                _chkShowTargetLinesChecked,
+                _uiController.MultiTargets,
+                _viewport.IsViewportHudMinimized,
+                _viewport.IsStatusHudMinimized,
+                ref _viewport.ViewportHudRect,
+                ref _viewport.StatusHudRect,
+                ref _viewport.ViewportMinBtnRect,
+                ref _viewport.StatusMinBtnRect,
+                _renderFps,
+                interpolationAlpha,
+                _uiController.SelectedRobotId,
+                _uiController.MultiNavigationElapsedSeconds,
+                _uiController.CompletedTaskCount,
+                _uiController.TaskEfficiencyPerMinute);
+        }
+
+        private float CalculateInterpolationAlpha(WarehouseGridSimulation.Core.Engine.SimulationSnapshot snapshot)
+        {
+            // 计算两个固定仿真快照之间的位姿插值比例。
+            // snapshot: 最近一次发布的仿真状态。
+            if (snapshot == null || !snapshot.IsRunning || snapshot.IsPaused) return 1f;
+
+            double currentWallClock = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+            double timeSinceSnapshot = Math.Max(0.0, currentWallClock - snapshot.WallClockTimeSeconds);
+            float fixedDt = _app.Status.FixedDeltaTime;
+            return fixedDt > 0f ? (float)Math.Clamp(timeSinceSnapshot / fixedDt, 0.0, 1.0) : 1f;
+        }
+    }
+}
