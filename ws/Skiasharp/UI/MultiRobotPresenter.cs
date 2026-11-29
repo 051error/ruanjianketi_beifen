@@ -25,11 +25,14 @@ namespace WarehouseGridSimulation.Skia.UI
         private readonly Random _random = new Random();
         private readonly HashSet<int> _reassigningRobots = new HashSet<int>();
         private readonly HashSet<int> _pendingReassignRobots = new HashSet<int>();
+        private readonly HashSet<int> _pendingRecoveryRobots = new HashSet<int>();
+        private readonly HashSet<int> _recoveryPlanningRobots = new HashSet<int>();
         private IMultiAgentPathPlanner _activePlanner;
         private bool _isEndlessMode;
         private int _lastSampledMinute;
         private int _lastCompletedCountAtMinute;
         private double _lastRetryTimestampSeconds;
+        private double _lastRecoveryRetryTimestampSeconds;
 
         public bool IsMultiNavigating { get; private set; }
         public int TotalGoalsReached { get; private set; }
@@ -68,6 +71,8 @@ namespace WarehouseGridSimulation.Skia.UI
                 _multiTargets.Clear();
                 _reassigningRobots.Clear();
                 _pendingReassignRobots.Clear();
+                _pendingRecoveryRobots.Clear();
+                _recoveryPlanningRobots.Clear();
             }
             IsMultiNavigating = false;
             TotalGoalsReached = 0;
@@ -75,6 +80,7 @@ namespace WarehouseGridSimulation.Skia.UI
             _lastSampledMinute = 0;
             _lastCompletedCountAtMinute = 0;
             _lastRetryTimestampSeconds = 0;
+            _lastRecoveryRetryTimestampSeconds = 0;
             _navStopwatch.Reset();
             _app.ResetCollisionStatistics();
         }
@@ -164,6 +170,8 @@ namespace WarehouseGridSimulation.Skia.UI
             {
                 _reassigningRobots.Remove(robotId);
                 _pendingReassignRobots.Remove(robotId);
+                _pendingRecoveryRobots.Remove(robotId);
+                _recoveryPlanningRobots.Remove(robotId);
             }
         }
 
@@ -188,8 +196,12 @@ namespace WarehouseGridSimulation.Skia.UI
             UpdateTaskEfficiency();
             if (IsEndlessMode)
             {
+                QueueRecoveryForStoppedRobots();
                 RetryPendingReassignments();
-                PublishStatus($"无尽模式持续巡航中: {_app.Robots.Count}台机群 | 累计达成目标: {TotalGoalsReached}个 ({_navStopwatch.Elapsed.TotalSeconds:F1}s)", UiStatusTone.Info);
+                RetryPendingRecoveries();
+                int recovering;
+                lock (_targetsLock) recovering = _pendingRecoveryRobots.Count + _recoveryPlanningRobots.Count;
+                PublishStatus($"无尽模式持续巡航中: {_app.Robots.Count}台机群 | 累计达成目标: {TotalGoalsReached}个 | 路径恢复中: {recovering}台 ({_navStopwatch.Elapsed.TotalSeconds:F1}s)", UiStatusTone.Info);
                 return;
             }
             if (GetCompletedTasksCount() < Math.Min(_app.Robots.Count, MultiTargets.Count)) return;
@@ -254,6 +266,12 @@ namespace WarehouseGridSimulation.Skia.UI
             // 显示单车恢复原目标路径的异步规划结果。
             // completed：应用层发布的恢复规划完成事件。
             if (completed.EngineGeneration != _app.Status.EngineGeneration) return;
+            lock (_targetsLock)
+            {
+                _recoveryPlanningRobots.Remove(completed.RobotId);
+                if (completed.Success) _pendingRecoveryRobots.Remove(completed.RobotId);
+                else _pendingRecoveryRobots.Add(completed.RobotId);
+            }
             PublishStatus(
                 completed.Success
                     ? $"机器人 #{completed.RobotId} 已恢复自动导航，继续前往原目标。"
@@ -356,6 +374,43 @@ namespace WarehouseGridSimulation.Skia.UI
             {
                 var robot = _app.Robots.FirstOrDefault(item => item.Id == robotId);
                 if (robot != null) OnRobotDestinationReached(new RobotDestinationReachedEvent(_app.Status.EngineGeneration, robotId, robot.GridPosition));
+            }
+        }
+
+        private void RetryPendingRecoveries()
+        {
+            if (_navStopwatch.Elapsed.TotalSeconds - _lastRecoveryRetryTimestampSeconds < 0.5) return;
+            _lastRecoveryRetryTimestampSeconds = _navStopwatch.Elapsed.TotalSeconds;
+            int[] pending;
+            lock (_targetsLock) pending = _pendingRecoveryRobots.Where(id => !_recoveryPlanningRobots.Contains(id)).ToArray();
+            foreach (int robotId in pending)
+            {
+                int index = FindRobotIndex(robotId);
+                var targets = MultiTargets;
+                if (index < 0 || index >= targets.Count) continue;
+                lock (_targetsLock) _recoveryPlanningRobots.Add(robotId);
+                var target = new GridPoint(targets[index].X, targets[index].Y);
+                if (!_app.RequestRecoveryPathToTarget(robotId, target, _activePlanner ?? MultiAgentPlannerRegistry.Default, _app.Status.EngineGeneration))
+                {
+                    lock (_targetsLock) _recoveryPlanningRobots.Remove(robotId);
+                }
+            }
+        }
+
+        private void QueueRecovery(int robotId)
+        {
+            lock (_targetsLock) _pendingRecoveryRobots.Add(robotId);
+        }
+
+        private void QueueRecoveryForStoppedRobots()
+        {
+            var robots = _app.Robots;
+            var targets = MultiTargets;
+            for (int index = 0; index < robots.Count && index < targets.Count; index++)
+            {
+                var robot = robots[index];
+                bool arrived = robot.GridPosition.X == targets[index].X && robot.GridPosition.Y == targets[index].Y;
+                if (!arrived && !robot.HasPath && !robot.IsManualOverrideActive && !robot.IsManualExitAwaitingConfirmation) QueueRecovery(robot.Id);
             }
         }
 

@@ -102,6 +102,30 @@ namespace WarehouseGridSimulation.Core.Traffic
             _confirmedFootprints[robotId] = new List<GridPoint> { preserveGrid };
         }
 
+        public void ReleaseAuthorizationsAfter(int robotId, IReadOnlyList<GridPoint> path, int authorizedIndex)
+        {
+            // 释放指定路径授权边界之后的预约资源，保留当前物理占用与已确认安全航段。
+            // robotId：目标机器人编号；path：机器人当前路径；authorizedIndex：保留的最大路径授权索引。
+            if (path == null || path.Count == 0) return;
+            int releaseStart = Math.Clamp(authorizedIndex + 1, 0, path.Count - 1);
+
+            for (int index = releaseStart; index < path.Count; index++)
+            {
+                GridPoint grid = path[index];
+                if (_reservedGrids.TryGetValue(grid, out int holder) && holder == robotId)
+                {
+                    _reservedGrids.Remove(grid);
+                }
+
+                if (index > 0)
+                {
+                    GridPoint from = path[index - 1];
+                    _reservedEdges.Remove(GetDirectedEdgeKey(from, grid));
+                    _reservedEdges.Remove(GetUndirectedEdgeKey(from, grid));
+                }
+            }
+        }
+
         public static long GetDirectedEdgeKey(GridPoint from, GridPoint to)
         {
             int fromCode = (from.X & 0xFFFF) | ((from.Y & 0xFFFF) << 16);

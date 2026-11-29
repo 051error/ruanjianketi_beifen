@@ -33,6 +33,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public DeadlockDiagnosticReport LatestDeadlockReport { get; private set; }
         private float _lastDeadlockCheckTime = -1f;
         private float _lastGlobalReplanTime = -999f;
+        private float _lastLocalCongestionReplanTime = -999f;
 
         private Thread _workerThread;
         private CancellationTokenSource _workerCts;
@@ -49,6 +50,8 @@ namespace WarehouseGridSimulation.Core.Engine
         private readonly HashSet<int> _manualExitAwaitingConfirmationRobotIds = new HashSet<int>();
         private readonly Dictionary<int, GridPoint> _manualExitStartConfirmedGrids = new Dictionary<int, GridPoint>();
         private readonly Dictionary<int, long> _robotPathSessionVersions = new Dictionary<int, long>();
+        private readonly Dictionary<int, float> _reservationProgressTimes = new Dictionary<int, float>();
+        private readonly Dictionary<int, int> _reservationProgressIndices = new Dictionary<int, int>();
 
         private readonly ConcurrentQueue<Action> _commandQueue = new ConcurrentQueue<Action>();
         private readonly List<string> _eventLogs = new List<string>();
@@ -139,6 +142,7 @@ namespace WarehouseGridSimulation.Core.Engine
                 _robots.Add(robot);
                 _motionControllers[robot.Id] = new MotionController(robot.Id);
                 _robotPathSessionVersions[robot.Id] = 0;
+                ResetReservationProgressWatchdog(robot.Id);
                 ReservationManager.RegisterRobotInitialGrid(robot.Id, robot.GridPosition);
             }
         }
@@ -175,6 +179,16 @@ namespace WarehouseGridSimulation.Core.Engine
             {
                 return _robotPathSessionVersions.TryGetValue(robotId, out long version) ? version : -1;
             }
+        }
+
+        private void ResetReservationProgressWatchdog(int robotId)
+        {
+            // 以当前仿真时间和授权位置重置指定机器人的远端预约进展看门狗。
+            // robotId：要重置的机器人编号。
+            _reservationProgressTimes[robotId] = SimulationTime;
+            _reservationProgressIndices[robotId] = _motionControllers.TryGetValue(robotId, out var controller)
+                ? controller.AuthorizedIndex
+                : 0;
         }
 
         private void AdvanceRobotPathSessionVersion(int robotId)
@@ -445,6 +459,8 @@ namespace WarehouseGridSimulation.Core.Engine
                 _manualExitAwaitingConfirmationRobotIds.Clear();
                 _manualExitStartConfirmedGrids.Clear();
                 _robotPathSessionVersions.Clear();
+                _reservationProgressTimes.Clear();
+                _reservationProgressIndices.Clear();
                 ReservationManager.Clear();
                 if (robots != null)
                 {
@@ -531,6 +547,7 @@ namespace WarehouseGridSimulation.Core.Engine
                 LatestDeadlockReport = null;
                 _lastDeadlockCheckTime = -1f;
                 _lastGlobalReplanTime = -999f;
+                _lastLocalCongestionReplanTime = -999f;
                 _isGlobalReplanningActive = false;
                 TaskManager.Clear();
                 _motionControllers.Clear();
@@ -539,6 +556,8 @@ namespace WarehouseGridSimulation.Core.Engine
                 _manualExitAwaitingConfirmationRobotIds.Clear();
                 _manualExitStartConfirmedGrids.Clear();
                 _robotPathSessionVersions.Clear();
+                _reservationProgressTimes.Clear();
+                _reservationProgressIndices.Clear();
                 _robots.Clear();
 
                 if (newMap != null)
@@ -755,7 +774,10 @@ namespace WarehouseGridSimulation.Core.Engine
                 }
             }
 
-            // 步骤 4.1：周期性死锁拓扑诊断与在线协同重规划自主消解
+            // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
+            MaintainReservationProgressWatchdog();
+
+            // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解
             if (_robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= 0.2f || _lastDeadlockCheckTime < 0f))
             {
                 _lastDeadlockCheckTime = SimulationTime;
@@ -770,6 +792,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     {
                         TryResolveStationaryBlockageByReplanning(LatestDeadlockReport);
                     }
+                    else if (LatestDeadlockReport.Status == DeadlockStatus.CongestionCluster) { TryResolveCongestionClusterByReplanning(LatestDeadlockReport); }
                     else if (LatestDeadlockReport.Status == DeadlockStatus.CascadingLongWaitBlockage)
                     {
                         TryResolveLongWaitBlockageByReplanning(LatestDeadlockReport);
@@ -882,6 +905,42 @@ namespace WarehouseGridSimulation.Core.Engine
             Tick++;
 
             return PublishSnapshot();
+        }
+
+        private void MaintainReservationProgressWatchdog()
+        {
+            // 回收未随确认栅格推进的远端预约，保留当前目标及其已确认安全通行段。
+            foreach (var robot in _robots)
+            {
+                if (_manualOverrideRobotIds.Contains(robot.Id) || _manualExitAwaitingConfirmationRobotIds.Contains(robot.Id)) continue;
+                if (!_motionControllers.TryGetValue(robot.Id, out var controller) || !controller.HasPath || controller.IsPathCompleted)
+                {
+                    _reservationProgressTimes.Remove(robot.Id);
+                    _reservationProgressIndices.Remove(robot.Id);
+                    continue;
+                }
+
+                if (!_reservationProgressIndices.TryGetValue(robot.Id, out int previousIndex) || previousIndex != controller.CurrentTargetIndex)
+                {
+                    _reservationProgressIndices[robot.Id] = controller.CurrentTargetIndex;
+                    _reservationProgressTimes[robot.Id] = SimulationTime;
+                    continue;
+                }
+
+                if (controller.AuthorizedIndex <= controller.CurrentTargetIndex ||
+                    robot.LinearVelocity > robot.Config.SpeedTolerance ||
+                    Math.Abs(robot.AngularVelocity) > 0.05f) continue;
+                float lastProgressTime = _reservationProgressTimes.TryGetValue(robot.Id, out float time) ? time : SimulationTime;
+                if (SimulationTime - lastProgressTime < Config.ReservationProgressTimeoutSeconds) continue;
+
+                int retainedIndex = Math.Max(controller.CurrentTargetIndex, controller.AuthorizedIndex - 1);
+                if (retainedIndex >= controller.AuthorizedIndex) continue;
+                ReservationManager.ReleaseAuthorizationsAfter(robot.Id, controller.CurrentPath, retainedIndex);
+                controller.RevokeAuthorizationAfter(retainedIndex);
+                _reservationProgressTimes[robot.Id] = SimulationTime;
+                _reservationProgressIndices[robot.Id] = controller.CurrentTargetIndex;
+                Log($"[预约进展看门狗] 机器人 #{robot.Id} 长时间未取得栅格确认，已回收远端预约并保留至路径索引 {retainedIndex}。");
+            }
         }
 
         private void SynchronizeManualOverrideReservation(SimulatedRobot robot)
@@ -1353,6 +1412,74 @@ namespace WarehouseGridSimulation.Core.Engine
                 _lastDeadlockCheckTime = SimulationTime;
             }
             return anyReplanned;
+        }
+
+        private bool TryResolveCongestionClusterByReplanning(DeadlockDiagnosticReport report)
+        {
+            // 对无环区域性拥堵执行局部时空协同重规划。
+            // report：本轮死锁与拥堵诊断结果。
+            if (SimulationTime - _lastLocalCongestionReplanTime < Config.GlobalReplanningCooldownSeconds)
+            {
+                return false;
+            }
+
+            if (report?.CongestionClusterAgents == null || MultiAgentPathPlanner == null)
+            {
+                return false;
+            }
+
+            var participantIds = report.CongestionClusterAgents
+                .Distinct()
+                .Take(Config.CongestionClusterMaximumRobots)
+                .ToList();
+            if (participantIds.Count < Config.CongestionClusterMinimumRobots)
+            {
+                return false;
+            }
+
+            var tasks = new List<AgentTask>();
+            foreach (int robotId in participantIds)
+            {
+                var robot = GetRobot(robotId);
+                var controller = GetMotionController(robotId);
+                if (robot == null || controller == null || !controller.HasPath || controller.IsPathCompleted)
+                {
+                    continue;
+                }
+
+                tasks.Add(new AgentTask(robotId, robot.ConfirmedGrid, controller.CurrentPath[^1]));
+            }
+
+            if (tasks.Count < Config.CongestionClusterMinimumRobots)
+            {
+                return false;
+            }
+
+            var participantSet = new HashSet<int>(tasks.Select(task => task.AgentId));
+            var obstacles = GetDynamicObstaclesForReplanning(-1, participantSet);
+            var result = MultiAgentPathPlanner.Plan(Map, tasks, new MultiAgentPlanOptions
+            {
+                TimeoutMilliseconds = 1500,
+                WhcaWindowK = 18,
+                EcbsSuboptimality = 1.30,
+                IsDynamicBlocked = point => obstacles.Contains(point)
+            });
+
+            if (!result.Success || result.AgentPaths == null || result.AgentPaths.Count != tasks.Count)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < tasks.Count; index++)
+            {
+                LoadRobotPathWithCentering(tasks[index].AgentId, result.AgentPaths[index], 0);
+            }
+
+            DeadlockManager.Reset();
+            _lastDeadlockCheckTime = SimulationTime;
+            _lastLocalCongestionReplanTime = SimulationTime;
+            Log($"[拥堵簇协同疏解成功] {tasks.Count} 台机器人完成局部时空协同重规划 ({result.ElapsedMilliseconds}ms)。");
+            return true;
         }
 
         private bool TryResolveLongWaitBlockageByReplanning(DeadlockDiagnosticReport report)

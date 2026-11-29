@@ -316,17 +316,30 @@ namespace WarehouseGridSimulation.Core.App
             _engine?.Pause();
         }
 
-        public bool QueueRobotPath(int robotId, IReadOnlyList<GridPoint> path, long expectedGeneration, long expectedPathSessionVersion)
+        public bool QueueRobotPath(int robotId, IReadOnlyList<GridPoint> path, long expectedGeneration, long expectedPathSessionVersion, Action<bool> onApplied = null)
         {
             // 将新路径安全排入指定引擎会话和路径版本的命令队列。
             // robotId：目标机器人编号；path：待装载路径；expectedGeneration：发起规划时捕获的引擎代次；expectedPathSessionVersion：发起规划时捕获的路径会话版本。
             var capturedEngine = _engine;
-            if (capturedEngine == null || expectedGeneration != _engineGeneration || path == null || path.Count == 0) return false;
+            if (capturedEngine == null || expectedGeneration != _engineGeneration || path == null || path.Count == 0)
+            {
+                onApplied?.Invoke(false);
+                return false;
+            }
             capturedEngine.EnqueueCommand(() =>
             {
-                if (capturedEngine != _engine || expectedGeneration != _engineGeneration || capturedEngine.GetRobot(robotId) == null) return;
-                if (capturedEngine.IsManualOverrideActive(robotId) || capturedEngine.GetRobotPathSessionVersion(robotId) != expectedPathSessionVersion) return;
-                capturedEngine.LoadRobotPathWithCentering(robotId, path, 0);
+                if (capturedEngine != _engine || expectedGeneration != _engineGeneration || capturedEngine.GetRobot(robotId) == null)
+                {
+                    onApplied?.Invoke(false);
+                    return;
+                }
+                if (capturedEngine.IsManualOverrideActive(robotId) || capturedEngine.GetRobotPathSessionVersion(robotId) != expectedPathSessionVersion)
+                {
+                    onApplied?.Invoke(false);
+                    return;
+                }
+                bool loaded = capturedEngine.LoadRobotPathWithCentering(robotId, path, 0);
+                onApplied?.Invoke(loaded);
             });
             return true;
         }
@@ -354,8 +367,7 @@ namespace WarehouseGridSimulation.Core.App
                 });
                 if (result.Success && result.AgentPaths?.Count > 0)
                 {
-                    bool queued = QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion);
-                    RobotPathPlanningCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, queued));
+                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, loaded => RobotPathPlanningCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
                 }
                 else
                 {
@@ -387,8 +399,14 @@ namespace WarehouseGridSimulation.Core.App
                     EcbsSuboptimality = 1.30,
                     IsDynamicBlocked = point => dynamicObstacles.Contains(point)
                 });
-                bool queued = result.Success && result.AgentPaths?.Count > 0 && QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion);
-                RobotRecoveryPlanningCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, queued));
+                if (result.Success && result.AgentPaths?.Count > 0)
+                {
+                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, loaded => RobotRecoveryPlanningCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
+                }
+                else
+                {
+                    RobotRecoveryPlanningCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, false));
+                }
             });
             return true;
         }

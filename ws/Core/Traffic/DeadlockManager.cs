@@ -46,7 +46,12 @@ namespace WarehouseGridSimulation.Core.Traffic
         /// <summary>
         /// 级联长等待/饿死受阻（等待前车或前方死锁区域过久超过超时阈值，需触发应急自主绕障重规划）。
         /// </summary>
-        CascadingLongWaitBlockage = 6
+        CascadingLongWaitBlockage = 6,
+
+        /// <summary>
+        /// 多台停滞车通过资源依赖连接形成的区域性拥堵，建议执行局部协同重规划。
+        /// </summary>
+        CongestionCluster = 7
     }
 
     /// <summary>
@@ -113,6 +118,7 @@ namespace WarehouseGridSimulation.Core.Traffic
         public List<DependencyRelation> AllDependencies { get; } = new List<DependencyRelation>();
         public List<int> StationaryBlockedAgents { get; } = new List<int>();
         public List<int> LongWaitBlockedAgents { get; } = new List<int>();
+        public List<int> CongestionClusterAgents { get; } = new List<int>();
         public string ResolutionDetails { get; set; } = string.Empty;
 
         public bool IsDeadlockActive => Status == DeadlockStatus.NeedGlobalReplanning ||
@@ -127,9 +133,9 @@ namespace WarehouseGridSimulation.Core.Traffic
     /// </summary>
     public sealed class DeadlockManager
     {
-        public double StallThresholdSeconds { get; set; } = 0.6;
-        public double DeadlockConfirmationSeconds { get; set; } = 0.4;
-        public double LongWaitThresholdSeconds { get; set; } = 3.5;
+        public double StallThresholdSeconds { get; set; } = 1.2;
+        public double DeadlockConfirmationSeconds { get; set; } = 0.8;
+        public double LongWaitThresholdSeconds { get; set; } = 2.5;
 
         private readonly Dictionary<int, double> _lastProgressTime = new Dictionary<int, double>();
         private readonly Dictionary<int, GridPoint> _lastProgressGrid = new Dictionary<int, GridPoint>();
@@ -195,8 +201,6 @@ namespace WarehouseGridSimulation.Core.Traffic
                 report.Status = DeadlockStatus.Normal;
                 return report;
             }
-
-            // 2. 分析受阻资源与持有者，构建有向等待依赖图 (Wait-For Graph)
             var waitGraph = new Dictionary<int, List<DependencyRelation>>();
             var stationaryBlockedCandidates = new List<int>();
 
@@ -272,6 +276,16 @@ namespace WarehouseGridSimulation.Core.Traffic
             var detectedCycles = FindCyclesInGraph(waitGraph);
             if (detectedCycles.Count == 0)
             {
+                var congestionCluster = FindLongWaitingCongestionCluster(waitGraph, currentSimSeconds);
+                if (congestionCluster.Count >= 2)
+                {
+                    report.Status = DeadlockStatus.CongestionCluster;
+                    report.CongestionClusterAgents.AddRange(congestionCluster);
+                    report.LongWaitBlockedAgents.AddRange(congestionCluster);
+                    report.ResolutionDetails = $"检测到区域性拥堵簇 [{string.Join(", ", congestionCluster.Select(id => $"#{id}"))}]，请求触发局部协同重规划";
+                    return report;
+                }
+
                 // 无环路：检查是否存在在途小车被已到站停泊车永久阻挡的单向阻塞
                 if (stationaryBlockedCandidates.Count > 0)
                 {
@@ -356,6 +370,43 @@ namespace WarehouseGridSimulation.Core.Traffic
             }
 
             return report;
+        }
+
+        private List<int> FindLongWaitingCongestionCluster(Dictionary<int, List<DependencyRelation>> graph, float now)
+        {
+            // 提取由等待依赖连接的连续长等待车辆，避免把无关区域误合并为同一个拥堵簇。
+            // graph：停滞机器人的等待依赖图；now：当前仿真时间。
+            var candidates = new HashSet<int>();
+            foreach (var pair in graph)
+            {
+                if (pair.Value.Count == 0) continue;
+                double duration = now - (_lastProgressTime.TryGetValue(pair.Key, out double time) ? time : now);
+                if (duration >= LongWaitThresholdSeconds) candidates.Add(pair.Key);
+            }
+
+            if (candidates.Count < 2)
+            {
+                return new List<int>();
+            }
+
+            var adjacency = candidates.ToDictionary(id => id, _ => new HashSet<int>());
+            foreach (var pair in graph)
+            {
+                if (!candidates.Contains(pair.Key)) continue;
+                foreach (var dependency in pair.Value)
+                {
+                    if (!candidates.Contains(dependency.BlockingAgent)) continue;
+                    adjacency[pair.Key].Add(dependency.BlockingAgent);
+                    adjacency[dependency.BlockingAgent].Add(pair.Key);
+                }
+            }
+
+            var connectedCandidates = adjacency
+                .Where(pair => pair.Value.Count > 0)
+                .Select(pair => pair.Key)
+                .OrderBy(id => id)
+                .ToList();
+            return connectedCandidates.Count >= 2 ? connectedCandidates : new List<int>();
         }
 
         private static int EvaluateBestVictim(

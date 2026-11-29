@@ -23,6 +23,21 @@ namespace WarehouseGridSimulation.Core.Engine
         public int LookaheadAuthorizationSteps { get; set; } = 4;
 
         /// <summary>
+        /// 远端预约持有但未取得确认栅格进展时的释放阈值（秒）。
+        /// </summary>
+        public float ReservationProgressTimeoutSeconds { get; set; } = 1.5f;
+
+        /// <summary>
+        /// 触发拥堵簇局部协同恢复所需的最少停滞车辆数。
+        /// </summary>
+        public int CongestionClusterMinimumRobots { get; set; } = 2;
+
+        /// <summary>
+        /// 局部拥堵簇协同重规划允许纳入的最大车辆数。
+        /// </summary>
+        public int CongestionClusterMaximumRobots { get; set; } = 10;
+
+        /// <summary>
         /// 检测到循环等待死锁时是否自动触发在线协同重规划自适应脱困。
         /// </summary>
         public bool AutoReplanningOnDeadlock { get; set; } = true;

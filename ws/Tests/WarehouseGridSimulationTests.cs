@@ -724,15 +724,19 @@ namespace WarehouseGridSimulation.Tests
         // 1. 下发旧导航目标 (15, 20)
             var res1 = app.NavigateRobot(1, oldTarget);
             Assert.IsTrue(res1.Success);
-            Assert.IsTrue(app.Engine.ReservationManager.ReservedGrids.ContainsKey(oldTarget), "旧目标点必须已被预约");
+            // 有限前瞻窗口不保证远端终点立即预约，验证重设目标后旧路径的预约已释放。
+            app.Engine.StepSingleTick();
+            var oldPathReservations = app.Engine.ReservationManager.ReservedGrids.Keys.ToList();
+            Assert.IsTrue(oldPathReservations.Count > 0, "旧路径前瞻窗口必须已产生预约");
 
         // 2. 在移动前或移动途中重新设定新目标 (20, 27)
             var res2 = app.NavigateRobot(1, newTarget);
             Assert.IsTrue(res2.Success);
 
-            // 3. 验证旧目标点及其路径上的预约资源已被彻底移除
-            Assert.IsFalse(app.Engine.ReservationManager.ReservedGrids.ContainsKey(oldTarget), "重设目标后旧目标点预约必须已被彻底释放");
-            Assert.IsTrue(app.Engine.ReservationManager.ReservedGrids.ContainsKey(newTarget), "新目标点已被正确预约");
+            // 3. 验证旧路径前瞻预约资源已被彻底移除，且新路径窗口已重新建立
+            Assert.IsFalse(oldPathReservations.Any(grid => app.Engine.ReservationManager.ReservedGrids.ContainsKey(grid)), "重设目标后旧路径预约必须已被彻底释放");
+            app.Engine.StepSingleTick();
+            Assert.IsTrue(app.Engine.ReservationManager.ReservedGrids.Count > 0, "新路径前瞻窗口必须已正确建立");
         }
 
         // 场景 22：长直道全速巡航停稳与终点严格正交航向对齐

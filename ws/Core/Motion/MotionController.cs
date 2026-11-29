@@ -77,6 +77,18 @@ namespace WarehouseGridSimulation.Core.Motion
             IsAwaitingAuthorization = false;
         }
 
+        public void RevokeAuthorizationAfter(int authorizedIndex)
+        {
+            // 收回超过当前安全位置的预授权路径段，迫使机器人在后续调度周期重新竞争资源。
+            // authorizedIndex：保留的最大路径授权索引。
+            if (CurrentPath == null || CurrentPath.Count == 0) return;
+            AuthorizedIndex = Math.Clamp(authorizedIndex, 0, CurrentPath.Count - 1);
+            if (CurrentTargetIndex > AuthorizedIndex)
+            {
+                IsAwaitingAuthorization = true;
+            }
+        }
+
         public void ClearPath()
         {
             // 清空当前控制路径并重置控制状态。

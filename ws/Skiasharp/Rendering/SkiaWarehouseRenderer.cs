@@ -733,13 +733,15 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     {
                         taskStatusStr = "-";
                     }
+                    else if (robot.IsManualOverrideActive) { taskStatusStr = "人工控制中"; }
+                    else if (robot.IsManualExitAwaitingConfirmation) { taskStatusStr = "归正至确认格"; }
                     else if (robot.IsAwaitingAuthorization)
                     {
                         taskStatusStr = robot.BlockingRobotId.HasValue
                             ? $"等待资源 (#{robot.BlockingRobotId.Value})"
                             : "等待资源";
                     }
-                    else if (robot.MotionState == RobotMotionState.MovingForward ||
+                    else if (robot.HasPath && !robot.IsPathCompleted ||
                              robot.MotionState == RobotMotionState.TurningLeft ||
                              robot.MotionState == RobotMotionState.TurningRight)
                     {
