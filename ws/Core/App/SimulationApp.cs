@@ -22,6 +22,9 @@ namespace WarehouseGridSimulation.Core.App
         private bool _backgroundWorkerEnabled;
         private ThreeGridDelayReleaseMode _delayReleaseMode = ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival;
 
+        public SimulationSessionManager SessionManager { get; } = new SimulationSessionManager();
+        public FleetCoordinationService CoordinationService { get; } = new FleetCoordinationService();
+
         public SimulationEngine Engine => _engine;
         public GridMap CurrentMap => _engine?.Map;
         public MapData CurrentMapData { get; private set; }
@@ -65,35 +68,12 @@ namespace WarehouseGridSimulation.Core.App
             _engine?.Dispose();
             CurrentMapData = data;
             _engineGeneration++;
-            _engine = new SimulationEngine(map, new SimulationConfig
-            {
-                EnableBackgroundWorker = _backgroundWorkerEnabled,
-                DelayReleaseMode = _delayReleaseMode
-            });
+            _engine = SessionManager.CreateEngineWithMap(map, data, _backgroundWorkerEnabled, _delayReleaseMode);
             _engine.SnapshotPublished += OnSnapshotPublished;
             _engine.LogEmitted += OnLogEmitted;
             _engine.RobotDestinationReached += OnRobotDestinationReached;
             _engine.ManualOverrideExitConfirmed += OnManualOverrideExitConfirmed;
-
-            if (data.InitialRobots != null)
-            {
-                foreach (var robotData in data.InitialRobots)
-                {
-                    _engine.AddRobot(new SimulatedRobot(robotData.Id, new GridPoint(robotData.X, robotData.Y), ParseHeading(robotData.Orientation), map.CellSizeMeters));
-                }
-            }
             _engine.PublishSnapshot();
-        }
-
-        private static float ParseHeading(string orientation)
-        {
-            // 将地图方向文本转换为机器人初始弧度航向。
-            // orientation: 地图数据中定义的方向文本。
-            if (string.Equals(orientation, "Up", StringComparison.OrdinalIgnoreCase)) return -(float)Math.PI * 0.5f;
-            if (string.Equals(orientation, "Right", StringComparison.OrdinalIgnoreCase)) return 0f;
-            if (string.Equals(orientation, "Down", StringComparison.OrdinalIgnoreCase)) return (float)Math.PI * 0.5f;
-            if (string.Equals(orientation, "Left", StringComparison.OrdinalIgnoreCase)) return (float)Math.PI;
-            return 0f;
         }
 
         private void OnSnapshotPublished(SimulationSnapshot snapshot)
@@ -161,29 +141,13 @@ namespace WarehouseGridSimulation.Core.App
         {
             // 创建指定取放站点之间的搬运任务。
             // pickStationId: 上货站点编号；dropStationId: 卸货站点编号；priority: 任务优先级。
-            if (_engine == null) return false;
-            var pick = _engine.Map.GetStation(pickStationId);
-            var drop = _engine.Map.GetStation(dropStationId);
-            if (pick == null || drop == null)
-            {
-                _engine.Log($"[创建任务失败] 站点 ID 无效: Pick={pickStationId}, Drop={dropStationId}");
-                return false;
-            }
-            var task = _engine.TaskManager.CreateTask(pick, drop, priority);
-            _engine.Log($"创建搬运任务 #{task.Id}: [{pick.Name}] -> [{drop.Name}] (优先级 P{priority})");
-            _engine.PublishSnapshot();
-            return true;
+            return SessionManager.CreateTransportTask(pickStationId, dropStationId, priority, _engine);
         }
 
         public bool CreateRandomTask()
         {
             // 使用随机上货和卸货站点创建搬运任务。
-            if (_engine == null) return false;
-            var picks = _engine.Map.PickStations.ToList();
-            var drops = _engine.Map.DropStations.ToList();
-            if (picks.Count == 0 || drops.Count == 0) return false;
-            var random = new Random();
-            return CreateTransportTask(picks[random.Next(picks.Count)].Id, drops[random.Next(drops.Count)].Id, random.Next(1, 4));
+            return SessionManager.CreateRandomTask(_engine);
         }
 
         public bool IsRobotNavigating(int robotId)
@@ -219,15 +183,7 @@ namespace WarehouseGridSimulation.Core.App
         {
             // 将首台机器人复位到地图定义的初始位姿。
             // initialGrid: 返回复位使用的初始栅格。
-            initialGrid = new GridPoint(CurrentMapData?.InitialRobots?.FirstOrDefault()?.X ?? 15, CurrentMapData?.InitialRobots?.FirstOrDefault()?.Y ?? 27);
-            var robot = _engine?.Robots.FirstOrDefault();
-            if (robot == null || CurrentMap == null) return false;
-            _engine.CancelNavigation(robot.Id);
-            float cellSize = CurrentMap.CellSizeMeters;
-            robot.TeleportForReset(new Pose2D((initialGrid.X + 0.5f) * cellSize, (initialGrid.Y + 0.5f) * cellSize, -(float)Math.PI * 0.5f));
-            _engine.ReservationManager.ReleaseRobotReservations(robot.Id, robot.ConfirmedGrid);
-            _engine.PublishSnapshot();
-            return true;
+            return SessionManager.ResetPrimaryRobotToInitialPose(_engine, CurrentMap, CurrentMapData, out initialGrid);
         }
 
         public void UpdateAllRobotConfigs(Action<RobotConfig> update)
@@ -283,139 +239,64 @@ namespace WarehouseGridSimulation.Core.App
         {
             // 使用值对象描述的初始位姿部署新的机器人机群。
             // spawns: 每台机器人的编号、栅格和航向配置。
-            if (_engine == null || CurrentMap == null) return false;
-            var robots = spawns?.Select(spawn => new SimulatedRobot(spawn.Id, spawn.Grid, spawn.Heading, CurrentMap.CellSizeMeters)).ToList();
-            _engine.SetRobots(robots);
-            return true;
+            return SessionManager.DeployFleet(spawns, _engine, CurrentMap);
         }
 
         public MultiAgentPlanResult StartMultiRobotNavigation(IReadOnlyList<GridPoint> targets, IMultiAgentPathPlanner planner, MultiAgentPlanOptions options)
         {
             // 为当前机群规划并装载协同路径后启动仿真。
             // targets: 与当前机器人稳定顺序对应的目标栅格；planner: 多智能体规划器；options: 规划参数。
-            if (_engine == null || targets == null || targets.Count == 0) return MultiAgentPlanResult.Fail("请先生成机群与目标点！");
-            var robots = _engine.Robots;
-            if (robots.Count == 0) return MultiAgentPlanResult.Fail("请先生成机群与目标点！");
-            if (robots.Any(robot => _engine.IsManualOverrideActive(robot.Id) || _engine.IsManualExitAwaitingConfirmation(robot.Id)))
-            {
-                return MultiAgentPlanResult.Fail("存在人工控制中或等待栅格确认的机器人，请先完成退出手动控制后再执行多机协同规划。");
-            }
-            var selectedPlanner = planner ?? _engine.MultiAgentPathPlanner ?? MultiAgentPlannerRegistry.Default;
-            var tasks = new List<AgentTask>();
-            for (int index = 0; index < robots.Count && index < targets.Count; index++) tasks.Add(new AgentTask(robots[index].Id, robots[index].ConfirmedGrid, targets[index]));
-            var result = selectedPlanner.Plan(CurrentMap, tasks, options ?? new MultiAgentPlanOptions());
-            if (!result.Success || result.IsTimeout) return result;
-            for (int index = 0; index < robots.Count && index < result.AgentPaths.Count; index++) _engine.LoadRobotPathWithCentering(robots[index].Id, result.AgentPaths[index], 0);
-            _engine.Start();
-            return result;
+            return CoordinationService.StartMultiRobotNavigation(targets, planner, options, _engine, CurrentMap);
         }
 
         public void StopMultiRobotNavigation()
         {
             // 暂停当前多机导航的物理推进。
-            _engine?.Pause();
+            CoordinationService.StopMultiRobotNavigation(_engine);
         }
 
         public bool QueueRobotPath(int robotId, IReadOnlyList<GridPoint> path, long expectedGeneration, long expectedPathSessionVersion, Action<bool> onApplied = null)
         {
             // 将新路径安全排入指定引擎会话和路径版本的命令队列。
             // robotId：目标机器人编号；path：待装载路径；expectedGeneration：发起规划时捕获的引擎代次；expectedPathSessionVersion：发起规划时捕获的路径会话版本。
-            var capturedEngine = _engine;
-            if (capturedEngine == null || expectedGeneration != _engineGeneration || path == null || path.Count == 0)
-            {
-                onApplied?.Invoke(false);
-                return false;
-            }
-            capturedEngine.EnqueueCommand(() =>
-            {
-                if (capturedEngine != _engine || expectedGeneration != _engineGeneration || capturedEngine.GetRobot(robotId) == null)
-                {
-                    onApplied?.Invoke(false);
-                    return;
-                }
-                if (capturedEngine.IsManualOverrideActive(robotId) || capturedEngine.GetRobotPathSessionVersion(robotId) != expectedPathSessionVersion)
-                {
-                    onApplied?.Invoke(false);
-                    return;
-                }
-                bool loaded = capturedEngine.LoadRobotPathWithCentering(robotId, path, 0);
-                onApplied?.Invoke(loaded);
-            });
-            return true;
+            return CoordinationService.QueueRobotPath(robotId, path, expectedGeneration, expectedPathSessionVersion, _engine, _engineGeneration, onApplied);
         }
 
         public bool StartMultiRobotNavigationForRobot(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration)
         {
             // 在后台规划指定机器人的无尽模式后续航段。
             // robotId: 目标机器人编号；target: 下一个目标栅格；planner: 选用的多智能体规划器；expectedGeneration: 规划请求所属的引擎代次。
-            var capturedEngine = _engine;
-            if (capturedEngine == null || expectedGeneration != _engineGeneration) return false;
-            var robot = capturedEngine.GetRobot(robotId);
-            if (robot == null) return false;
-            long pathSessionVersion = capturedEngine.GetRobotPathSessionVersion(robotId);
-            var startGrid = robot.ConfirmedGrid;
-            var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
-            var map = CurrentMap;
-            Task.Run(() =>
-            {
-                var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
-                {
-                    TimeoutMilliseconds = 1500,
-                    WhcaWindowK = 18,
-                    EcbsSuboptimality = 1.30,
-                    IsDynamicBlocked = point => dynamicObstacles.Contains(point)
-                });
-                if (result.Success && result.AgentPaths?.Count > 0)
-                {
-                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, loaded => RobotPathPlanningCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
-                }
-                else
-                {
-                    RobotPathPlanningCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false));
-                }
-            });
-            return true;
+            return CoordinationService.StartMultiRobotNavigationForRobot(
+                robotId,
+                target,
+                planner,
+                expectedGeneration,
+                _engine,
+                _engineGeneration,
+                CurrentMap,
+                evt => RobotPathPlanningCompleted?.Invoke(evt));
         }
 
         public bool RequestRecoveryPathToTarget(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration)
         {
             // 为完成手动退出确认的单台小车异步恢复至原目标路径。
             // robotId：要恢复自动导航的机器人编号；target：该车原目标栅格；planner：当前多机规划器；expectedGeneration：所属引擎代次。
-            var capturedEngine = _engine;
-            if (capturedEngine == null || expectedGeneration != _engineGeneration) return false;
-            if (capturedEngine.IsManualOverrideActive(robotId) || capturedEngine.IsManualExitAwaitingConfirmation(robotId)) return false;
-            var robot = capturedEngine.GetRobot(robotId);
-            if (robot == null) return false;
-            long pathSessionVersion = capturedEngine.GetRobotPathSessionVersion(robotId);
-            var startGrid = robot.ConfirmedGrid;
-            var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
-            var map = CurrentMap;
-            Task.Run(() =>
-            {
-                var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
-                {
-                    TimeoutMilliseconds = 1500,
-                    WhcaWindowK = 18,
-                    EcbsSuboptimality = 1.30,
-                    IsDynamicBlocked = point => dynamicObstacles.Contains(point)
-                });
-                if (result.Success && result.AgentPaths?.Count > 0)
-                {
-                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, loaded => RobotRecoveryPlanningCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
-                }
-                else
-                {
-                    RobotRecoveryPlanningCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, false));
-                }
-            });
-            return true;
+            return CoordinationService.RequestRecoveryPathToTarget(
+                robotId,
+                target,
+                planner,
+                expectedGeneration,
+                _engine,
+                _engineGeneration,
+                CurrentMap,
+                evt => RobotRecoveryPlanningCompleted?.Invoke(evt));
         }
 
         public MultiAgentPlanResult PlanMultiAgentPaths(IReadOnlyList<AgentTask> tasks, MultiAgentPlanOptions options = null)
         {
             // 为调用方提供多智能体路径规划结果而不修改当前机器人路径。
             // tasks: 待规划的智能体任务；options: 规划参数。
-            return _engine == null ? MultiAgentPlanResult.Fail("仿真引擎未就绪") : _engine.PlanMultiAgentPaths(tasks, options);
+            return CoordinationService.PlanMultiAgentPaths(tasks, options, _engine);
         }
 
         public bool EnterManualOverride(int robotId)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
+using WarehouseGridSimulation.Core.Motion;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
 
@@ -177,6 +178,31 @@ namespace WarehouseGridSimulation.Core.Tasks
                         break;
                 }
             }
+        }
+
+        public bool HandleDestinationArrival(SimulatedRobot robot, MotionController controller, Action<string> logAction)
+        {
+            // 处理机器人到达终点时的搬运任务状态转移与路径清空。
+            // robot: 到达终点的机器人实体; controller: 机器人的底层运动控制器; logAction: 日志输出委托。
+            if (robot == null || !robot.CurrentTaskId.HasValue) return false;
+            var task = _tasks.FirstOrDefault(t => t.Id == robot.CurrentTaskId.Value);
+            if (task == null) return false;
+
+            if (task.Status == TaskStatus.MovingToPick && robot.GridPosition == task.PickStation.Position)
+            {
+                task.Status = TaskStatus.WaitingPick;
+                controller?.ClearPath();
+                logAction?.Invoke($"机器人 #{robot.Id} 到达上货点 {task.PickStation.Name}，停稳等待上货");
+                return true;
+            }
+            if (task.Status == TaskStatus.MovingToDrop && robot.GridPosition == task.DropStation.Position)
+            {
+                task.Status = TaskStatus.WaitingDrop;
+                controller?.ClearPath();
+                logAction?.Invoke($"机器人 #{robot.Id} 到达卸货点 {task.DropStation.Name}，停稳等待卸货");
+                return true;
+            }
+            return false;
         }
     }
 }

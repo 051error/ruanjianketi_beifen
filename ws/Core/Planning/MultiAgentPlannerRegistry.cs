@@ -12,7 +12,7 @@ namespace WarehouseGridSimulation.Core.Planning
     {
         private static readonly Dictionary<string, IMultiAgentPathPlanner> _registry = new(StringComparer.OrdinalIgnoreCase);
 
-        public static IMultiAgentPathPlanner Default => Get("ECBS") ?? GetAll().FirstOrDefault();
+        public static IMultiAgentPathPlanner Default => Get("WHCAStar") ?? GetAll().FirstOrDefault();
 
         static MultiAgentPlannerRegistry()
         {
