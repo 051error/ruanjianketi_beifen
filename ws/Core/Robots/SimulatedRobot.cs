@@ -1,5 +1,6 @@
 using System;
 using WarehouseGridSimulation.Core.Geometry;
+using WarehouseGridSimulation.Core.Motion;
 
 namespace WarehouseGridSimulation.Core.Robots
 {
@@ -22,6 +23,7 @@ namespace WarehouseGridSimulation.Core.Robots
         public float BatteryPercentage { get; set; } = 100f;
 
         public RobotConfig Config { get; }
+        public MotionController Controller { get; }
         public RobotCommand ActiveCommand { get; private set; } = RobotCommand.Stop;
 
         public float RemainingDistance { get; private set; }
@@ -38,6 +40,7 @@ namespace WarehouseGridSimulation.Core.Robots
             // id: 机器人全局唯一标识编号; x: 初始世界横坐标; y: 初始世界纵坐标; heading: 初始航向角; cellSizeMeters: 地图单网格物理尺寸; config: 动力学参数配置。
             Id = id;
             Config = config ?? new RobotConfig();
+            Controller = new MotionController(id);
             _cellSizeMeters = cellSizeMeters > 0f ? cellSizeMeters : 0.55f;
             Position = new Pose2D(x, y, heading);
             PreviousPosition = Position;
@@ -183,7 +186,7 @@ namespace WarehouseGridSimulation.Core.Robots
             }
             else
             {
-                // 3. 停止 (制动) 信号执行：严格按减速度物理滑行制动停下 (方案 A)
+                // 3. 停止 (制动) 信号执行：严格按减速度物理滑行制动停下
                 LinearVelocity = Math.Max(0f, LinearVelocity - Config.LinearDeceleration * dt);
                 if (AngularVelocity > 0f)
                 {
@@ -227,6 +230,13 @@ namespace WarehouseGridSimulation.Core.Robots
             {
                 ConfirmedGrid = new GridPoint(gx, gy);
             }
+        }
+
+        public RobotCommand ComputeNextMotionCommand(float cellSizeMeters, float dt)
+        {
+            // 驱动车载底层运动控制器计算当前仿真步长下的控制指令。
+            // cellSizeMeters: 单网格物理尺寸; dt: 步进时间间隔。
+            return Controller.ComputeNextCommand(this, cellSizeMeters, dt);
         }
 
         public void TeleportForReset(Pose2D pose)

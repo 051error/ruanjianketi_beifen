@@ -52,7 +52,8 @@ namespace WarehouseGridSimulation.Core.Traffic
             foreach (var robot in robots)
             {
                 if (manualOverrideRobotIds != null && manualOverrideRobotIds.Contains(robot.Id)) continue;
-                if (motionControllers != null && motionControllers.TryGetValue(robot.Id, out var controller) && controller.HasPath && !controller.IsPathCompleted)
+                var controller = robot.Controller;
+                if (controller != null && controller.HasPath && !controller.IsPathCompleted)
                 {
                     int lookaheadSteps = (robots.Count <= 1) ? 9999 : config.LookaheadAuthorizationSteps;
                     while (controller.AuthorizedIndex < controller.CurrentPath.Count - 1 &&
@@ -95,7 +96,8 @@ namespace WarehouseGridSimulation.Core.Traffic
             {
                 if ((manualOverrideRobotIds != null && manualOverrideRobotIds.Contains(robot.Id)) ||
                     (manualExitRobotIds != null && manualExitRobotIds.Contains(robot.Id))) continue;
-                if (motionControllers == null || !motionControllers.TryGetValue(robot.Id, out var controller) || !controller.HasPath || controller.IsPathCompleted)
+                var controller = robot.Controller;
+                if (controller == null || !controller.HasPath || controller.IsPathCompleted)
                 {
                     _reservationProgressTimes.Remove(robot.Id);
                     _reservationProgressIndices.Remove(robot.Id);
@@ -170,7 +172,8 @@ namespace WarehouseGridSimulation.Core.Traffic
             if (robot == null || reservationManager == null || map == null) return;
 
             SynchronizePhysicalEnvelopeReservation(robot, reservationManager, map);
-            if (motionControllers == null || !motionControllers.TryGetValue(robot.Id, out var controller) || !controller.IsPathCompleted || robot.MotionState != RobotMotionState.Stopped) return;
+            var controller = robot.Controller;
+            if (controller == null || !controller.IsPathCompleted || robot.MotionState != RobotMotionState.Stopped) return;
             reservationManager.ReleaseRobotReservations(robot.Id, robot.ConfirmedGrid);
             _manualExitStartConfirmedGrids.Remove(robot.Id);
             manualExitAwaitingRobotIds?.Remove(robot.Id);

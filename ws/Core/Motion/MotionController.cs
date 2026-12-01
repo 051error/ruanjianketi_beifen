@@ -126,6 +126,32 @@ namespace WarehouseGridSimulation.Core.Motion
             return dx1 != dx2 || dy1 != dy2;
         }
 
+        private static (float X, float Y) GetGridCenterPhysical(GridPoint grid, float cellSizeMeters)
+        {
+            // 获取网格中心的二维世界物理坐标。
+            return ((grid.X + 0.5f) * cellSizeMeters, (grid.Y + 0.5f) * cellSizeMeters);
+        }
+
+        private static (float Dist, float ProjRemaining, float Dx, float Dy, int SegDx, int SegDy) CalculateTargetMetrics(
+            SimulatedRobot robot,
+            GridPoint targetGrid,
+            GridPoint prevGrid,
+            float cellSizeMeters)
+        {
+            // 计算小车到目标网格中心的物理几何向量、欧氏距离与沿航段的投影剩余距离。
+            var (targetPhysX, targetPhysY) = GetGridCenterPhysical(targetGrid, cellSizeMeters);
+            float dx = targetPhysX - robot.Position.X;
+            float dy = targetPhysY - robot.Position.Y;
+            float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+
+            int segDx = targetGrid.X - prevGrid.X;
+            int segDy = targetGrid.Y - prevGrid.Y;
+            float segLen = (float)Math.Sqrt(segDx * segDx + segDy * segDy);
+            float projRemaining = (segLen > 1e-4f) ? (dx * segDx + dy * segDy) / segLen : dist;
+
+            return (dist, projRemaining, dx, dy, segDx, segDy);
+        }
+
         private float CalculateRemainingStraightDistance(SimulatedRobot robot, float cellSizeMeters)
         {
             // 计算沿当前直线航段连续延伸到下一个转弯点或终点的累积直线距离。
@@ -142,13 +168,8 @@ namespace WarehouseGridSimulation.Core.Motion
                 endIdx++;
             }
 
-            var endGrid = CurrentPath[endIdx];
-            float endPhysX = (endGrid.X + 0.5f) * cellSizeMeters;
-            float endPhysY = (endGrid.Y + 0.5f) * cellSizeMeters;
-
-            float dx = endPhysX - robot.Position.X;
-            float dy = endPhysY - robot.Position.Y;
-            return (float)Math.Sqrt(dx * dx + dy * dy);
+            var (endPhysX, endPhysY) = GetGridCenterPhysical(CurrentPath[endIdx], cellSizeMeters);
+            return robot.Position.DistanceTo(endPhysX, endPhysY);
         }
 
         private float CalculateDistanceToAuthorizedEnd(SimulatedRobot robot, float cellSizeMeters)
@@ -159,9 +180,7 @@ namespace WarehouseGridSimulation.Core.Motion
             int targetIndex = Math.Clamp(CurrentTargetIndex, 0, CurrentPath.Count - 1);
             int authIndex = Math.Clamp(AuthorizedIndex, targetIndex, CurrentPath.Count - 1);
 
-            var currTargetGrid = CurrentPath[targetIndex];
-            float tx = (currTargetGrid.X + 0.5f) * cellSizeMeters;
-            float ty = (currTargetGrid.Y + 0.5f) * cellSizeMeters;
+            var (tx, ty) = GetGridCenterPhysical(CurrentPath[targetIndex], cellSizeMeters);
             float dist = robot.Position.DistanceTo(tx, ty);
 
             for (int i = targetIndex; i < authIndex; i++)
@@ -195,12 +214,8 @@ namespace WarehouseGridSimulation.Core.Motion
 
             IsAwaitingAuthorization = false;
             GridPoint targetGrid = CurrentPath[CurrentTargetIndex];
-            float targetPhysX = (targetGrid.X + 0.5f) * cellSizeMeters;
-            float targetPhysY = (targetGrid.Y + 0.5f) * cellSizeMeters;
-
-            float dx = targetPhysX - robot.Position.X;
-            float dy = targetPhysY - robot.Position.Y;
-            float dist = (float)Math.Sqrt(dx * dx + dy * dy);
+            GridPoint prevGrid = CurrentTargetIndex > 0 ? CurrentPath[CurrentTargetIndex - 1] : targetGrid;
+            var (dist, projRemaining, dx, dy, segDx, segDy) = CalculateTargetMetrics(robot, targetGrid, prevGrid, cellSizeMeters);
 
             bool isFinalNode = (CurrentTargetIndex == CurrentPath.Count - 1);
             bool isAuthorizedSegmentEnd = (CurrentTargetIndex == AuthorizedIndex);
@@ -208,13 +223,6 @@ namespace WarehouseGridSimulation.Core.Motion
                               IsTurnAhead(CurrentPath, CurrentTargetIndex);
             bool isHomeDocking = (CurrentTargetIndex == 0);
             bool isFlyByNode = !isFinalNode && !isAuthorizedSegmentEnd && !isNextTurn && !isHomeDocking;
-
-            // 计算沿当前航段行进矢量的剩余投影距离，防止单步越界后 Atan2 反转误掉头
-            GridPoint prevGrid = CurrentTargetIndex > 0 ? CurrentPath[CurrentTargetIndex - 1] : targetGrid;
-            int segDx = targetGrid.X - prevGrid.X;
-            int segDy = targetGrid.Y - prevGrid.Y;
-            float segLen = (float)Math.Sqrt(segDx * segDx + segDy * segDy);
-            float projRemaining = (segLen > 1e-4f) ? (dx * segDx + dy * segDy) / segLen : dist;
 
             // 2. 检查是否到达当前节点容差范围或穿过通过点
             if (isFinalNode)
@@ -294,23 +302,15 @@ namespace WarehouseGridSimulation.Core.Motion
 
             // 重新计算向当前有效节点的矢量
             targetGrid = CurrentPath[CurrentTargetIndex];
-            targetPhysX = (targetGrid.X + 0.5f) * cellSizeMeters;
-            targetPhysY = (targetGrid.Y + 0.5f) * cellSizeMeters;
-            dx = targetPhysX - robot.Position.X;
-            dy = targetPhysY - robot.Position.Y;
-            dist = (float)Math.Sqrt(dx * dx + dy * dy);
+            prevGrid = CurrentTargetIndex > 0 ? CurrentPath[CurrentTargetIndex - 1] : targetGrid;
+            (dist, projRemaining, dx, dy, segDx, segDy) = CalculateTargetMetrics(robot, targetGrid, prevGrid, cellSizeMeters);
+
             isFinalNode = (CurrentTargetIndex == CurrentPath.Count - 1);
             isAuthorizedSegmentEnd = (CurrentTargetIndex == AuthorizedIndex);
             isNextTurn = (CurrentTargetIndex > 0 && CurrentTargetIndex < CurrentPath.Count - 1) &&
                          IsTurnAhead(CurrentPath, CurrentTargetIndex);
             isHomeDocking = (CurrentTargetIndex == 0);
             isFlyByNode = !isFinalNode && !isAuthorizedSegmentEnd && !isNextTurn && !isHomeDocking;
-
-            prevGrid = CurrentTargetIndex > 0 ? CurrentPath[CurrentTargetIndex - 1] : targetGrid;
-            segDx = targetGrid.X - prevGrid.X;
-            segDy = targetGrid.Y - prevGrid.Y;
-            segLen = (float)Math.Sqrt(segDx * segDx + segDy * segDy);
-            projRemaining = (segLen > 1e-4f) ? (dx * segDx + dy * segDy) / segLen : dist;
 
             // 3. 航向对齐判断：归正微运动段朝向锚点中心，常规航段使用严格正交航向锁定
             float desiredHeading = (segDx != 0 || segDy != 0)
@@ -335,10 +335,13 @@ namespace WarehouseGridSimulation.Core.Motion
             bool requiresBrakingToStop = isFinalNode || isAuthorizedSegmentEnd || isNextTurn || isHomeDocking;
             bool isBrakingForAuthEnd = false;
 
-            // 动力学提前制动前瞻：计算以当前速度滑行至授权终点所需的物理制动滑行距离，若逼近授权终点则强制进入减速
-            float distToAuthEnd = CalculateDistanceToAuthorizedEnd(robot, cellSizeMeters);
+            // 动力学提前制动前瞻：计算以当前速度滑行至当前连续正交直道终点 (第一个转弯点或授权终点) 所需的物理制动滑行距离
+            // 严格以直道终点作为刹车前瞻目标，杜绝向直角转弯外侧下发折线累加距离导致的过冲与扫掠碰撞
+            float straightRemainingDist = CalculateRemainingStraightDistance(robot, cellSizeMeters);
             float stoppingDistance = (robot.LinearVelocity * robot.LinearVelocity) / (2f * robot.Config.LinearDeceleration);
-            if (distToAuthEnd <= stoppingDistance + 0.15f)
+            float dynamicBrakingMargin = Math.Max(0.32f, cellSizeMeters * 0.6f);
+
+            if (straightRemainingDist <= stoppingDistance + dynamicBrakingMargin)
             {
                 requiresBrakingToStop = true;
                 isBrakingForAuthEnd = true;
@@ -348,7 +351,7 @@ namespace WarehouseGridSimulation.Core.Motion
             {
                 // 仅当当前节点即为停车对齐目标且物理线速度已降为低速时，才启动闭环微调
                 bool isAtBrakingTarget = isFinalNode || isAuthorizedSegmentEnd || isNextTurn || isHomeDocking;
-                if (isAtBrakingTarget && projRemaining <= robot.Config.CreepThreshold && robot.LinearVelocity <= 0.25f)
+                if (isAtBrakingTarget && projRemaining <= robot.Config.CreepThreshold && robot.LinearVelocity <= 0.40f)
                 {
                     if (projRemaining <= 0.003f)
                     {
@@ -367,10 +370,8 @@ namespace WarehouseGridSimulation.Core.Motion
                     return RobotCommand.Move(stepMove);
                 }
 
-                // 在高速减速阶段：
-                // 若是因为逼近授权终点减速，下发到达授权终点的实际剩余总物理距离以完整执行动力学梯形减速；
-                // 否则下发当前节点剩余距离。
-                float effectiveBrakingDist = isBrakingForAuthEnd ? Math.Max(0.01f, distToAuthEnd) : Math.Max(0.01f, projRemaining);
+                // 在高速减速阶段：下发到达当前直道终点的实际剩余物理距离以执行动力学梯形减速，严禁超过当前正交直道
+                float effectiveBrakingDist = isBrakingForAuthEnd ? Math.Max(0.01f, straightRemainingDist) : Math.Max(0.01f, projRemaining);
                 return RobotCommand.Move(effectiveBrakingDist);
             }
 

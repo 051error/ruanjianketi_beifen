@@ -35,6 +35,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public TrafficCoordinator TrafficCoordinator { get; } = new TrafficCoordinator();
         public RobotManager RobotManager { get; } = new RobotManager();
         public NavigationService NavigationService { get; } = new NavigationService();
+        public ManualControlService ManualControlService { get; } = new ManualControlService();
         private float _lastDeadlockCheckTime = -1f;
 
         private Thread _workerThread;
@@ -79,6 +80,7 @@ namespace WarehouseGridSimulation.Core.Engine
             DeadlockManager = new DeadlockManager();
 
             ReservationManager.LongWaitDetected += OnLongWaitWarning;
+            ManualControlService.ManualOverrideExitConfirmed += (id, grid) => ManualOverrideExitConfirmed?.Invoke(id, grid);
         }
 
         private void OnLongWaitWarning(int robotId, GridPoint grid, float waitTime, string reason)
@@ -100,9 +102,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robotId：受控机器人编号；action：人工控制动作；active：动作是否处于按下状态。
             lock (_stateLock)
             {
-                if (!RobotManager.CanManualDrive(robotId)) return false;
-                EnqueueCommand(() => RobotManager.ApplyManualDriveCommand(robotId, action, active, IsRunning && !IsPaused, Start));
-                return true;
+                return ManualControlService.QueueManualDriveCommand(robotId, action, active, this);
             }
         }
 
@@ -135,7 +135,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robotId：待查询的机器人编号。
             lock (_stateLock)
             {
-                return RobotManager.IsManualExitAwaitingConfirmation(robotId);
+                return ManualControlService.IsManualExitAwaitingConfirmation(robotId, RobotManager);
             }
         }
 
@@ -161,7 +161,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robotId：待查询的机器人编号。
             lock (_stateLock)
             {
-                return RobotManager.IsManualOverrideActive(robotId);
+                return ManualControlService.IsManualOverrideActive(robotId, RobotManager);
             }
         }
 
@@ -171,7 +171,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robotId：要进入人工接管的机器人编号。
             lock (_stateLock)
             {
-                return RobotManager.EnterManualOverride(robotId, ReservationManager, TrafficCoordinator, () => PublishSnapshot());
+                return ManualControlService.EnterManualOverride(robotId, this);
             }
         }
 
@@ -181,7 +181,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robotId：要退出人工接管的机器人编号。
             lock (_stateLock)
             {
-                return RobotManager.ExitManualOverride(robotId, ReservationManager, TrafficCoordinator, Map, () => PublishSnapshot());
+                return ManualControlService.ExitManualOverride(robotId, this);
             }
         }
 
@@ -470,9 +470,8 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 2：读取一致的当前状态 & 更新任务分配
             TaskManager.AssignPendingTasks(Robots, Map, PathPlanner, (robot, task, path) =>
             {
-                var controller = GetMotionController(robot.Id);
                 // 初始授权第一格 (当前所在格)
-                controller?.SetPath(path, initialAuthorizedIndex: 0);
+                robot.Controller.SetPath(path, initialAuthorizedIndex: 0);
                 Log($"任务 #{task.Id} 分配给机器人 #{robot.Id}，前往上货点 {task.PickStation.Name}");
             });
 
@@ -480,14 +479,12 @@ namespace WarehouseGridSimulation.Core.Engine
             TaskManager.UpdateActiveTasks(dt, Robots, Map, PathPlanner,
                 onProceedToDrop: (robot, task, path) =>
                 {
-                    var controller = GetMotionController(robot.Id);
-                    controller?.SetPath(path, initialAuthorizedIndex: 0);
+                    robot.Controller.SetPath(path, initialAuthorizedIndex: 0);
                     Log($"机器人 #{robot.Id} 完成上货，装载货物前往卸货点 {task.DropStation.Name}");
                 },
                 onTaskCompleted: (robot, task) =>
                 {
-                    var controller = GetMotionController(robot.Id);
-                    controller?.ClearPath();
+                    robot.Controller.ClearPath();
                     Log($"机器人 #{robot.Id} 完成卸货，任务 #{task.Id} 已顺利完成！");
                 });
 
@@ -512,9 +509,9 @@ namespace WarehouseGridSimulation.Core.Engine
             foreach (var robot in Robots)
             {
                 if (RobotManager.ManualOverrideRobotIds.Contains(robot.Id)) continue;
-                if (RobotManager.MotionControllers.TryGetValue(robot.Id, out var controller) && controller.HasPath && !controller.IsPathCompleted)
+                if (robot.Controller.HasPath && !robot.Controller.IsPathCompleted)
                 {
-                    var cmd = controller.ComputeNextCommand(robot, cellSize, dt);
+                    var cmd = robot.ComputeNextMotionCommand(cellSize, dt);
                     robot.ExecuteCommand(cmd);
                 }
             }
@@ -543,17 +540,12 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 8：更新任务与资源占用 (基于地标确认执行双格安全锁交接与释放)
             foreach (var robot in Robots)
             {
-                if (RobotManager.ManualOverrideRobotIds.Contains(robot.Id))
+                if (ManualControlService.HandleManualRobotTick(robot, this))
                 {
-                    TrafficCoordinator.SynchronizeManualOverrideReservation(robot, ReservationManager);
                     continue;
                 }
-                if (RobotManager.ManualExitAwaitingConfirmationRobotIds.Contains(robot.Id))
-                {
-                    TrafficCoordinator.SynchronizeManualExitReservation(robot, RobotManager.MotionControllers, ReservationManager, Map, RobotManager.ManualExitAwaitingConfirmationRobotIds, (id, grid) => ManualOverrideExitConfirmed?.Invoke(id, grid), () => PublishSnapshot());
-                    continue;
-                }
-                if (RobotManager.MotionControllers.TryGetValue(robot.Id, out var controller))
+                var controller = robot.Controller;
+                if (controller != null)
                 {
                     if (controller.HasPath && controller.CurrentTargetIndex < controller.CurrentPath.Count)
                     {

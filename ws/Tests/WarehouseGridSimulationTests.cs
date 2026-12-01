@@ -2181,5 +2181,206 @@ namespace WarehouseGridSimulation.Tests
             Assert.IsNotNull(snap1);
             Assert.AreEqual(2, snap1.BlockingRobotId, "小车 1 等待被小车 2 占用的栅格时，BlockingRobotId 必须为 2");
         }
+
+        // 场景 60：大规模 LMAPF 无尽模式持续协同巡航后台压力测试 (50台 AGV / 3000步长 / 碰撞次数与效能评估报告)
+        [TestMethod]
+        [TestCategory("Stress")]
+        public void Scenario60_LargeScaleLmapfStressTest()
+        {
+            // 在默认30x30地图上部署50台AGV执行3000步无尽模式持续协同巡航后台压测并统计输出碰撞与效能指标。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+
+            var freeGrids = new List<GridPoint>();
+            for (int x = 0; x < map.Width; x++)
+            {
+                for (int y = 0; y < map.Height; y++)
+                {
+                    var pt = new GridPoint(x, y);
+                    if (!map.IsObstacle(pt))
+                    {
+                        freeGrids.Add(pt);
+                    }
+                }
+            }
+
+            // 伪随机可复现洗牌挑选 50 个互不重叠的无障碍栅格
+            var rand = new Random(42);
+            for (int i = freeGrids.Count - 1; i > 0; i--)
+            {
+                int k = rand.Next(i + 1);
+                (freeGrids[i], freeGrids[k]) = (freeGrids[k], freeGrids[i]);
+            }
+
+            int robotCount = 50;
+            var robots = new List<SimulatedRobot>();
+            for (int i = 0; i < robotCount; i++)
+            {
+                var pt = freeGrids[i];
+                float heading = pt.X < map.Width / 2 ? 0f : (float)Math.PI;
+                robots.Add(new SimulatedRobot(i + 1, pt, heading, map.CellSizeMeters));
+            }
+
+            var config = new SimulationConfig
+            {
+                AutoPauseOnCollision = false,
+                DelayReleaseMode = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination,
+                LookaheadAuthorizationSteps = 3
+            };
+            var engine = new SimulationEngine(map, config);
+            var collisionRecords = new List<CollisionEvent>();
+            engine.CollisionOccurred += col => collisionRecords.Add(col);
+            engine.SetRobots(robots);
+
+            var currentTargets = new Dictionary<int, GridPoint>();
+            var usedTargets = new HashSet<GridPoint>();
+            var planner = MultiAgentPlannerRegistry.Get("ECBS") ?? MultiAgentPlannerRegistry.Default;
+            var initialTasks = new List<AgentTask>();
+
+            foreach (var r in robots)
+            {
+                var target = DiagonalTargetAllocator.FindDiagonalTarget(map, r, usedTargets);
+                currentTargets[r.Id] = target;
+                usedTargets.Add(target);
+                initialTasks.Add(new AgentTask(r.Id, r.ConfirmedGrid, target));
+            }
+
+            // 批量为 50 台小车下发初始规划路径
+            var initialPlan = planner.Plan(map, initialTasks, new MultiAgentPlanOptions
+            {
+                TimeoutMilliseconds = 3000,
+                WhcaWindowK = 18,
+                EcbsSuboptimality = 1.30
+            });
+
+            if (initialPlan.Success && initialPlan.AgentPaths != null && initialPlan.AgentPaths.Count == robots.Count)
+            {
+                for (int i = 0; i < robots.Count; i++)
+                {
+                    engine.LoadRobotPathWithCentering(robots[i].Id, initialPlan.AgentPaths[i], 0);
+                }
+            }
+            else
+            {
+                foreach (var task in initialTasks)
+                {
+                    var res = engine.PathPlanner.PlanPath(map, task.Start, task.Target);
+                    if (res.Success && res.Path != null)
+                    {
+                        engine.LoadRobotPathWithCentering(task.AgentId, res.Path, 0);
+                    }
+                }
+            }
+
+            int totalGoalsReached = 0;
+            int totalSteps = 3000;
+            var pendingReassign = new Queue<(int RobotId, int RetryStep)>();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            for (int step = 1; step <= totalSteps; step++)
+            {
+                engine.StepSingleTick();
+
+                // 巡检到站小车
+                foreach (var r in engine.Robots)
+                {
+                    if (currentTargets.TryGetValue(r.Id, out var target) &&
+                        r.ConfirmedGrid == target &&
+                        r.MotionState == RobotMotionState.Stopped &&
+                        r.Controller.IsPathCompleted)
+                    {
+                        totalGoalsReached++;
+                        usedTargets.Remove(target);
+
+                        var newTarget = DiagonalTargetAllocator.FindDiagonalTarget(map, r, usedTargets);
+                        currentTargets[r.Id] = newTarget;
+                        usedTargets.Add(newTarget);
+
+                        var dynObstacles = engine.GetDynamicObstaclesForReplanning(r.Id);
+                        var planResult = planner.Plan(map, new List<AgentTask> { new AgentTask(r.Id, r.ConfirmedGrid, newTarget) }, new MultiAgentPlanOptions
+                        {
+                            TimeoutMilliseconds = 500,
+                            WhcaWindowK = 16,
+                            EcbsSuboptimality = 1.35,
+                            IsDynamicBlocked = pt => dynObstacles.Contains(pt)
+                        });
+
+                        if (planResult.Success && planResult.AgentPaths != null && planResult.AgentPaths.Count > 0)
+                        {
+                            engine.LoadRobotPathWithCentering(r.Id, planResult.AgentPaths[0], 0);
+                        }
+                        else
+                        {
+                            pendingReassign.Enqueue((r.Id, step + 5));
+                        }
+                    }
+                }
+
+                // 处理重试接力池
+                int pendingCount = pendingReassign.Count;
+                for (int p = 0; p < pendingCount; p++)
+                {
+                    var item = pendingReassign.Dequeue();
+                    if (step < item.RetryStep)
+                    {
+                        pendingReassign.Enqueue(item);
+                        continue;
+                    }
+
+                    var r = engine.GetRobot(item.RobotId);
+                    if (r != null && currentTargets.TryGetValue(r.Id, out var target))
+                    {
+                        var dynObstacles = engine.GetDynamicObstaclesForReplanning(r.Id);
+                        var planResult = planner.Plan(map, new List<AgentTask> { new AgentTask(r.Id, r.ConfirmedGrid, target) }, new MultiAgentPlanOptions
+                        {
+                            TimeoutMilliseconds = 500,
+                            WhcaWindowK = 16,
+                            EcbsSuboptimality = 1.40,
+                            IsDynamicBlocked = pt => dynObstacles.Contains(pt)
+                        });
+
+                        if (planResult.Success && planResult.AgentPaths != null && planResult.AgentPaths.Count > 0)
+                        {
+                            engine.LoadRobotPathWithCentering(r.Id, planResult.AgentPaths[0], 0);
+                        }
+                        else
+                        {
+                            pendingReassign.Enqueue((r.Id, step + 5));
+                        }
+                    }
+                }
+            }
+
+            sw.Stop();
+
+            int totalCollisions = engine.CollisionDetector.TotalCollisionCount;
+            double elapsedSec = sw.Elapsed.TotalSeconds;
+            double stepsPerSec = totalSteps / Math.Max(0.001, elapsedSec);
+            double physicalDurationMin = (totalSteps * config.FixedDeltaTime) / 60.0;
+            double throughputPerMin = totalGoalsReached / Math.Max(0.001, physicalDurationMin);
+
+            Console.WriteLine();
+            Console.WriteLine("======================================================================");
+            Console.WriteLine("       大规模 LMAPF 无尽模式持续协同巡航后台压力测试报告 (Scenario 60)");
+            Console.WriteLine("======================================================================");
+            Console.WriteLine($"机群规模:               {robotCount} 台 AGV");
+            Console.WriteLine($"地图规格:               {map.Width} x {map.Height} 正交网格 (单格 {map.CellSizeMeters}m)");
+            Console.WriteLine($"推演步长:               {totalSteps} 步 (物理时间 {totalSteps * config.FixedDeltaTime:F1}s / {physicalDurationMin:F1}分钟)");
+            Console.WriteLine($"实际运行耗时:           {elapsedSec:F2} 秒 ({stepsPerSec:F1} steps/s)");
+            Console.WriteLine($"累计达成目标数:         {totalGoalsReached} 个");
+            Console.WriteLine($"任务吞吐率:             {throughputPerMin:F2} 目标/分钟");
+            Console.WriteLine($"平均每台达成目标:       {(double)totalGoalsReached / robotCount:F2} 个");
+            Console.WriteLine($"【核心指标】碰撞总次数: {totalCollisions} 次");
+            if (collisionRecords.Count > 0)
+            {
+                Console.WriteLine("----------------------------------------------------------------------");
+                Console.WriteLine("【碰撞事故详细诊断记录】:");
+                foreach (var col in collisionRecords)
+                {
+                    Console.WriteLine($"  * [@{col.SimulationTime:F1}s] {col.Description} (位置: {col.Location})");
+                }
+            }
+            Console.WriteLine("======================================================================");
+            Console.WriteLine();
+        }
     }
 }

@@ -15,12 +15,11 @@ namespace WarehouseGridSimulation.Core.Robots
     public class RobotManager
     {
         public IReadOnlyList<SimulatedRobot> Robots => _robots;
-        public IReadOnlyDictionary<int, MotionController> MotionControllers => _motionControllers;
+        public IReadOnlyDictionary<int, MotionController> MotionControllers => _robots.ToDictionary(r => r.Id, r => r.Controller);
         public ISet<int> ManualOverrideRobotIds => _manualOverrideRobotIds;
         public ISet<int> ManualExitAwaitingConfirmationRobotIds => _manualExitAwaitingConfirmationRobotIds;
 
         private readonly List<SimulatedRobot> _robots = new List<SimulatedRobot>();
-        private readonly Dictionary<int, MotionController> _motionControllers = new Dictionary<int, MotionController>();
         private readonly Dictionary<int, long> _robotPathSessionVersions = new Dictionary<int, long>();
         private readonly HashSet<int> _manualOverrideRobotIds = new HashSet<int>();
         private readonly HashSet<int> _manualExitAwaitingConfirmationRobotIds = new HashSet<int>();
@@ -31,7 +30,6 @@ namespace WarehouseGridSimulation.Core.Robots
             // robot: 待添加的仿真机器人实体; reservationManager: 栅格预约管理器; trafficCoordinator: 交通协调器。
             if (robot == null) throw new ArgumentNullException(nameof(robot));
             _robots.Add(robot);
-            _motionControllers[robot.Id] = new MotionController(robot.Id);
             _robotPathSessionVersions[robot.Id] = 0;
             trafficCoordinator?.ResetProgressWatchdog(robot.Id);
             reservationManager?.RegisterRobotInitialGrid(robot.Id, robot.GridPosition);
@@ -50,7 +48,6 @@ namespace WarehouseGridSimulation.Core.Robots
                 {
                     r.HasCollided = false;
                     _robots.Add(r);
-                    _motionControllers[r.Id] = new MotionController(r.Id);
                     reservationManager?.RegisterRobotInitialGrid(r.Id, r.GridPosition);
                 }
             }
@@ -60,7 +57,6 @@ namespace WarehouseGridSimulation.Core.Robots
         {
             // 清空所有注册的机器人、运动控制器、路径会话版本及人工接管状态集合。
             _robots.Clear();
-            _motionControllers.Clear();
             _robotPathSessionVersions.Clear();
             _manualOverrideRobotIds.Clear();
             _manualExitAwaitingConfirmationRobotIds.Clear();
@@ -76,8 +72,7 @@ namespace WarehouseGridSimulation.Core.Robots
         public MotionController GetMotionController(int robotId)
         {
             // 获取指定机器人关联的底层运动控制器实例。
-            _motionControllers.TryGetValue(robotId, out var mc);
-            return mc;
+            return GetRobot(robotId)?.Controller;
         }
 
         public long GetRobotPathSessionVersion(int robotId)
@@ -136,8 +131,7 @@ namespace WarehouseGridSimulation.Core.Robots
             // requestSnapshot: 请求发布最新快照的委托。
             var robot = GetRobot(robotId);
             if (robot == null) return false;
-            _motionControllers.TryGetValue(robotId, out var controller);
-            controller?.ClearPath();
+            robot.Controller.ClearPath();
             AdvanceRobotPathSessionVersion(robotId);
             reservationManager?.ReleaseRobotReservations(robotId, robot.ConfirmedGrid);
             _manualExitAwaitingConfirmationRobotIds.Remove(robotId);
@@ -156,12 +150,11 @@ namespace WarehouseGridSimulation.Core.Robots
             var robot = GetRobot(robotId);
             if (robot == null) return false;
             robot.ExecuteCommand(RobotCommand.Brake());
-            _motionControllers.TryGetValue(robotId, out var controller);
-            controller?.ClearPath();
+            robot.Controller.ClearPath();
             AdvanceRobotPathSessionVersion(robotId);
             trafficCoordinator?.SynchronizePhysicalEnvelopeReservation(robot, reservationManager, map);
             trafficCoordinator?.SetManualExitStartConfirmedGrid(robotId, robot.ConfirmedGrid);
-            controller?.SetPath(new[] { robot.ConfirmedGrid }, initialAuthorizedIndex: 0, startTargetIndex: 0);
+            robot.Controller.SetPath(new[] { robot.ConfirmedGrid }, initialAuthorizedIndex: 0, startTargetIndex: 0);
             _manualExitAwaitingConfirmationRobotIds.Add(robotId);
             trafficCoordinator?.RemoveManualOverride(robotId);
             _manualOverrideRobotIds.Remove(robotId);
