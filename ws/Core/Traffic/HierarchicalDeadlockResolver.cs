@@ -17,6 +17,8 @@ namespace WarehouseGridSimulation.Core.Traffic
         private volatile bool _isGlobalReplanningActive = false;
         private float _lastGlobalReplanTime = -999f;
         private float _lastLocalCongestionReplanTime = -999f;
+        private long _cachedObstaclesTick = -1;
+        private readonly Dictionary<int, List<GridPoint>> _cachedLowSpeedEnvelopes = new Dictionary<int, List<GridPoint>>();
 
         public bool TryResolve(DeadlockDiagnosticReport report, SimulationEngine engine)
         {
@@ -293,7 +295,7 @@ namespace WarehouseGridSimulation.Core.Traffic
 
         public HashSet<GridPoint> GetDynamicObstaclesForReplanning(SimulationEngine engine, int replanningRobotId, IEnumerable<int> coReplanningRobotIds = null)
         {
-            // 提取重规划时必须绝对绕开的动态硬障碍物网格集合 (含停泊车、死锁/低速车及其占有栅格)。
+            // 提取重规划时必须绝对绕开的动态硬障碍物网格集合并按当前仿真 Tick 懒加载缓存几何包络。
             // replanningRobotId: 当前执行重规划的机器人全局编号; coReplanningRobotIds: 同时参与时空协同重规划的一组机器人编号集合。
             var blocked = new HashSet<GridPoint>();
             var coReplanners = coReplanningRobotIds != null ? new HashSet<int>(coReplanningRobotIds) : new HashSet<int>();
@@ -309,27 +311,42 @@ namespace WarehouseGridSimulation.Core.Traffic
             float cellSize = engine.Map?.CellSizeMeters ?? 0.55f;
             int width = engine.Map?.Width ?? 30;
             int height = engine.Map?.Height ?? 30;
+            long currentTick = engine.Tick;
 
-            foreach (var r in engine.Robots)
+            if (_cachedObstaclesTick != currentTick)
             {
-                if (r.Id == replanningRobotId || coReplanners.Contains(r.Id)) continue;
+                _cachedObstaclesTick = currentTick;
+                _cachedLowSpeedEnvelopes.Clear();
 
-                if (r.LinearVelocity <= 0.2f || r.MotionState == RobotMotionState.Stopped)
+                foreach (var r in engine.Robots)
                 {
-                    blocked.Add(r.ConfirmedGrid);
-                    float rRadius = r.Config?.CollisionRadius ?? 0.25f;
-                    int minGx = Math.Max(0, (int)Math.Floor((r.Position.X - rRadius) / cellSize));
-                    int maxGx = Math.Min(width - 1, (int)Math.Floor((r.Position.X + rRadius) / cellSize));
-                    int minGy = Math.Max(0, (int)Math.Floor((r.Position.Y - rRadius) / cellSize));
-                    int maxGy = Math.Min(height - 1, (int)Math.Floor((r.Position.Y + rRadius) / cellSize));
-
-                    for (int gx = minGx; gx <= maxGx; gx++)
+                    if (r.LinearVelocity <= 0.2f || r.MotionState == RobotMotionState.Stopped)
                     {
-                        for (int gy = minGy; gy <= maxGy; gy++)
+                        var envelopes = new List<GridPoint> { r.ConfirmedGrid };
+                        float rRadius = r.Config?.CollisionRadius ?? 0.25f;
+                        int minGx = Math.Max(0, (int)Math.Floor((r.Position.X - rRadius) / cellSize));
+                        int maxGx = Math.Min(width - 1, (int)Math.Floor((r.Position.X + rRadius) / cellSize));
+                        int minGy = Math.Max(0, (int)Math.Floor((r.Position.Y - rRadius) / cellSize));
+                        int maxGy = Math.Min(height - 1, (int)Math.Floor((r.Position.Y + rRadius) / cellSize));
+
+                        for (int gx = minGx; gx <= maxGx; gx++)
                         {
-                            blocked.Add(new GridPoint(gx, gy));
+                            for (int gy = minGy; gy <= maxGy; gy++)
+                            {
+                                envelopes.Add(new GridPoint(gx, gy));
+                            }
                         }
+                        _cachedLowSpeedEnvelopes[r.Id] = envelopes;
                     }
+                }
+            }
+
+            foreach (var kvp in _cachedLowSpeedEnvelopes)
+            {
+                if (kvp.Key == replanningRobotId || coReplanners.Contains(kvp.Key)) continue;
+                foreach (var pt in kvp.Value)
+                {
+                    blocked.Add(pt);
                 }
             }
 

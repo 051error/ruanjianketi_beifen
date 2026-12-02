@@ -1413,6 +1413,7 @@ namespace WarehouseGridSimulation.Tests
                 engine.Step();
             }
 
+            Console.WriteLine($"Scenario36 状态: Confirmed={r1.ConfirmedGrid}, Pos={r1.Position}, PathDone={mc1.IsPathCompleted}, PathCount={mc1.CurrentPath?.Count}, TargetIdx={mc1.CurrentTargetIndex}");
             Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不与停泊车辆发生碰撞");
             Assert.AreEqual(new GridPoint(5, 5), r2.ConfirmedGrid, "停泊车辆 2 号车始终保持在原位停稳");
             Assert.IsTrue(mc1.IsPathCompleted, "1 号车应通过自主绕障重规划顺利到达目的地");
@@ -2211,7 +2212,7 @@ namespace WarehouseGridSimulation.Tests
                 (freeGrids[i], freeGrids[k]) = (freeGrids[k], freeGrids[i]);
             }
 
-            int robotCount = 50;
+            int robotCount = 100;
             var robots = new List<SimulatedRobot>();
             for (int i = 0; i < robotCount; i++)
             {
@@ -2227,8 +2228,18 @@ namespace WarehouseGridSimulation.Tests
                 LookaheadAuthorizationSteps = 3
             };
             var engine = new SimulationEngine(map, config);
-            var collisionRecords = new List<CollisionEvent>();
-            engine.CollisionOccurred += col => collisionRecords.Add(col);
+            var collisionRecords = new List<string>();
+            engine.CollisionOccurred += col =>
+            {
+                var r1 = engine.GetRobot(col.RobotId1);
+                var r2 = col.RobotId2.HasValue ? engine.GetRobot(col.RobotId2.Value) : null;
+                var mc1 = r1?.Controller;
+                var mc2 = r2?.Controller;
+                string details = $"[@{col.SimulationTime:F1}s] {col.Description}\n" +
+                                 $"    -> 车1 (#{col.RobotId1}): Pos=({r1?.Position.X:F3}, {r1?.Position.Y:F3}), Confirmed={r1?.ConfirmedGrid}, TargetIdx={mc1?.CurrentTargetIndex}, AuthIdx={mc1?.AuthorizedIndex}, Speed={r1?.LinearVelocity:F2}, State={r1?.MotionState}, Head={r1?.Position.Heading * 180f / Math.PI:F1}°, TargetGrid={mc1?.CurrentTargetGrid}\n" +
+                                 $"    -> 车2 (#{col.RobotId2}): Pos=({r2?.Position.X:F3}, {r2?.Position.Y:F3}), Confirmed={r2?.ConfirmedGrid}, TargetIdx={mc2?.CurrentTargetIndex}, AuthIdx={mc2?.AuthorizedIndex}, Speed={r2?.LinearVelocity:F2}, State={r2?.MotionState}, Head={r2?.Position.Heading * 180f / Math.PI:F1}°, TargetGrid={mc2?.CurrentTargetGrid}";
+                collisionRecords.Add(details);
+            };
             engine.SetRobots(robots);
 
             var currentTargets = new Dictionary<int, GridPoint>();
@@ -2273,6 +2284,8 @@ namespace WarehouseGridSimulation.Tests
 
             int totalGoalsReached = 0;
             int totalSteps = 3000;
+            float maxOffsetFromCenter = 0f;
+            int offCenterCount = 0;
             var pendingReassign = new Queue<(int RobotId, int RetryStep)>();
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -2289,6 +2302,12 @@ namespace WarehouseGridSimulation.Tests
                         r.Controller.IsPathCompleted)
                     {
                         totalGoalsReached++;
+                        float targetCenterX = (target.X + 0.5f) * map.CellSizeMeters;
+                        float targetCenterY = (target.Y + 0.5f) * map.CellSizeMeters;
+                        float offset = r.Position.DistanceTo(targetCenterX, targetCenterY);
+                        if (offset > maxOffsetFromCenter) maxOffsetFromCenter = offset;
+                        if (offset > 0.015f) offCenterCount++;
+
                         usedTargets.Remove(target);
 
                         var newTarget = DiagonalTargetAllocator.FindDiagonalTarget(map, r, usedTargets);
@@ -2370,17 +2389,110 @@ namespace WarehouseGridSimulation.Tests
             Console.WriteLine($"任务吞吐率:             {throughputPerMin:F2} 目标/分钟");
             Console.WriteLine($"平均每台达成目标:       {(double)totalGoalsReached / robotCount:F2} 个");
             Console.WriteLine($"【核心指标】碰撞总次数: {totalCollisions} 次");
+            Console.WriteLine($"【偏位诊断】最大到站偏位: {maxOffsetFromCenter:F4}m, 偏位超过1.5cm次数: {offCenterCount}/{totalGoalsReached}");
             if (collisionRecords.Count > 0)
             {
                 Console.WriteLine("----------------------------------------------------------------------");
                 Console.WriteLine("【碰撞事故详细诊断记录】:");
-                foreach (var col in collisionRecords)
+                foreach (var line in collisionRecords)
                 {
-                    Console.WriteLine($"  * [@{col.SimulationTime:F1}s] {col.Description} (位置: {col.Location})");
+                    Console.WriteLine($"  * {line}");
                 }
             }
             Console.WriteLine("======================================================================");
             Console.WriteLine();
+
+            Assert.IsTrue(totalGoalsReached > 0, "100台大规模机群在 3000 步内必须持续完成任务目标");
+        }
+
+        // 场景 61：验证 RCS 专用规划调度管道并发执行与超时新鲜度丢弃保护
+        [TestMethod]
+        public void Scenario61_RcsPlanningDispatcherConcurrencyAndFreshnessTimeout()
+        {
+            // 验证专用规划调度器能够按配置并发数执行计算并在排队超时时安全丢弃过期任务。
+            using var dispatcher = new RcsPlanningDispatcher(maxDegreeOfParallelism: 2);
+            int executedCount = 0;
+            int expiredCount = 0;
+
+            // 投递 2 个耗时任务占用全部 2 个 Worker
+            dispatcher.EnqueuePlanningTask(() => Thread.Sleep(100));
+            dispatcher.EnqueuePlanningTask(() => Thread.Sleep(100));
+
+            // 投递 1 个超短容忍度 (10ms) 的任务，因排队超时必须触发 onExpired
+            bool enqueued = dispatcher.EnqueuePlanningTask(
+                work: () => Interlocked.Increment(ref executedCount),
+                onExpired: () => Interlocked.Increment(ref expiredCount),
+                maxQueueWaitMilliseconds: 10.0);
+
+            Assert.IsTrue(enqueued);
+            Thread.Sleep(200);
+
+            Assert.AreEqual(1, Interlocked.CompareExchange(ref expiredCount, 0, 0), "排队严重超时的过期任务必须被安全丢弃触发 onExpired");
+            Assert.AreEqual(0, Interlocked.CompareExchange(ref executedCount, 0, 0), "被丢弃的任务绝不可被执行");
+        }
+
+        // 场景 62：验证路径安全装载门禁在起点不一致或前方已被占领时拒绝过期路径
+        [TestMethod]
+        public void Scenario62_FreshnessGateRejectsStalePathWhenStartMismatchesOrStepBlocked()
+        {
+            // 验证当小车物理位置已偏离规划起点或第一步已被他车占领时时效性门禁拒绝装载。
+            var map = new GridMap(10, 10, 0.55f);
+            var engine = new SimulationEngine(map);
+            var r1 = new SimulatedRobot(1, new GridPoint(1, 1), 0f, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(2, 1), 0f, 0.55f);
+            engine.SetRobots(new[] { r1, r2 });
+
+            var service = new FleetCoordinationService();
+            long gen = 1L;
+            long ver1 = engine.GetRobotPathSessionVersion(1);
+
+            // 1. 测试起点不一致：尝试给位于 (1,1) 的小车装载起点为 (3,3) 的路径
+            bool applied1 = false;
+            service.QueueRobotPath(1, new[] { new GridPoint(3, 3), new GridPoint(4, 3) }, gen, ver1, engine, gen, ok => applied1 = ok);
+            engine.ProcessPendingCommands();
+            Assert.IsFalse(applied1, "规划起点与小车实际确认栅格不一致时，门禁必须拒绝装载");
+
+            // 2. 测试第一步前进目标已被其他小车实际占用：(1,1) -> (2,1)，而 (2,1) 当前正被小车 2 占用
+            bool applied2 = false;
+            service.QueueRobotPath(1, new[] { new GridPoint(1, 1), new GridPoint(2, 1) }, gen, ver1, engine, gen, ok => applied2 = ok);
+            engine.ProcessPendingCommands();
+            Assert.IsFalse(applied2, "第一步前进网格已被他车实际占有时，门禁必须拒绝装载以防全速追尾");
+        }
+
+        // 场景 63：验证停稳状态下对微过冲小车安全解脱推进节点杜绝站桩死锁
+        [TestMethod]
+        public void Scenario63_SignedProjectionBrakingPreventsNegativeOvershootThrust()
+        {
+            // 验证当小车在终点停稳但滑行微过冲2cm时到站判定成功宣告完成杜绝卡死在任务中。
+            float cellSize = 0.55f;
+            // 目标终点为 (1,1)，中心为 (0.825m, 0.825m)，小车已静止停稳(v=0)，位置处于 0.845m (微过冲 2cm)
+            var robot = new SimulatedRobot(1, 0.845f, 0.825f, 0f, cellSize);
+            var mc = robot.Controller;
+            mc.SetPath(new[] { new GridPoint(0, 1), new GridPoint(1, 1) }, initialAuthorizedIndex: 1, startTargetIndex: 1);
+
+            var cmd = mc.ComputeNextCommand(robot, cellSize, 0.1f);
+            Assert.AreEqual(RobotCommandType.Stop, cmd.Type, "小车在目标处已彻底抱闸");
+            Assert.IsTrue(mc.IsPathCompleted, "静止停稳后微过冲2cm的小车必须成功完成路径判定，绝不可死锁在任务中");
+        }
+
+        // 场景 64：验证转弯节点在停稳微过冲时成功推进目标节点绝不死锁
+        [TestMethod]
+        public void Scenario64_TurnNodeWithMicroOvershootAdvancesTargetWhenStopped()
+        {
+            // 验证直角拐弯处小车停稳滑行微过冲2cm时成功自增CurrentTargetIndex并开始原地自旋绝不卡死在原地。
+            float cellSize = 0.55f;
+            // 路径为 (1,1) -> (2,1) -> (2,2)，其中 (2,1) 为直角拐弯点，中心为 (1.375m, 0.825m)
+            // 小车在 (2,1) 停稳 (v=0)，位置为 X = 1.395m (微过冲 2cm)，朝向 0(向右)
+            var robot = new SimulatedRobot(1, 1.395f, 0.825f, 0f, cellSize);
+            var mc = robot.Controller;
+            var path = new[] { new GridPoint(1, 1), new GridPoint(2, 1), new GridPoint(2, 2) };
+            mc.SetPath(path, initialAuthorizedIndex: 2, startTargetIndex: 1);
+
+            // 当小车停稳在 (2,1) 时，控制器必须判定 isDocked 并将 CurrentTargetIndex 推进到 2
+            var cmd = mc.ComputeNextCommand(robot, cellSize, 0.1f);
+            Assert.AreEqual(2, mc.CurrentTargetIndex, "停稳在拐弯点且微过冲2cm的小车必须成功自增推进至下一转向节点");
+            Assert.IsFalse(mc.IsPathCompleted, "任务尚未结束");
+            Assert.AreEqual(RobotCommandType.RotateAngle, cmd.Type, "目标节点推进后小车必须立即收到转向指令自旋对齐新航向");
         }
     }
 }

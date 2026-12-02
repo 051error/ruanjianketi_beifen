@@ -33,6 +33,8 @@ namespace WarehouseGridSimulation.Skia.UI
         private int _lastCompletedCountAtMinute;
         private double _lastRetryTimestampSeconds;
         private double _lastRecoveryRetryTimestampSeconds;
+        private readonly Dictionary<int, double> _nextRetryAllowedTime = new Dictionary<int, double>();
+        private readonly Dictionary<int, int> _retryFailureCounts = new Dictionary<int, int>();
 
         public bool IsMultiNavigating { get; private set; }
         public int TotalGoalsReached { get; private set; }
@@ -61,6 +63,7 @@ namespace WarehouseGridSimulation.Skia.UI
             _app.RobotPathPlanningCompleted += OnRobotPathPlanningCompleted;
             _app.ManualOverrideExitConfirmed += OnManualOverrideExitConfirmed;
             _app.RobotRecoveryPlanningCompleted += OnRobotRecoveryPlanningCompleted;
+            IsEndlessMode = true;
         }
 
         public void ClearTargets()
@@ -73,6 +76,8 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingReassignRobots.Clear();
                 _pendingRecoveryRobots.Clear();
                 _recoveryPlanningRobots.Clear();
+                _nextRetryAllowedTime.Clear();
+                _retryFailureCounts.Clear();
             }
             IsMultiNavigating = false;
             TotalGoalsReached = 0;
@@ -263,14 +268,27 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void OnRobotRecoveryPlanningCompleted(RobotRecoveryPlanningCompletedEvent completed)
         {
-            // 显示单车恢复原目标路径的异步规划结果。
+            // 显示单车恢复原目标路径的异步规划结果并维护退避状态。
             // completed：应用层发布的恢复规划完成事件。
             if (completed.EngineGeneration != _app.Status.EngineGeneration) return;
+            double now = _navStopwatch.Elapsed.TotalSeconds;
             lock (_targetsLock)
             {
                 _recoveryPlanningRobots.Remove(completed.RobotId);
-                if (completed.Success) _pendingRecoveryRobots.Remove(completed.RobotId);
-                else _pendingRecoveryRobots.Add(completed.RobotId);
+                if (completed.Success)
+                {
+                    _pendingRecoveryRobots.Remove(completed.RobotId);
+                    _retryFailureCounts.Remove(completed.RobotId);
+                    _nextRetryAllowedTime.Remove(completed.RobotId);
+                }
+                else
+                {
+                    _pendingRecoveryRobots.Add(completed.RobotId);
+                    int failCount = _retryFailureCounts.TryGetValue(completed.RobotId, out int c) ? c + 1 : 1;
+                    _retryFailureCounts[completed.RobotId] = failCount;
+                    double backoff = Math.Min(1.0, 0.2 * failCount);
+                    _nextRetryAllowedTime[completed.RobotId] = now + backoff;
+                }
             }
             PublishStatus(
                 completed.Success
@@ -333,7 +351,7 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void OnRobotPathPlanningCompleted(RobotPathPlanningCompletedEvent completed)
         {
-            // 在异步路径规划完成后更新目标状态或加入重试池。
+            // 在异步路径规划完成后更新目标状态或加入自适应退避重试池。
             // completed: 应用层发布的规划完成结果。
             if (completed.EngineGeneration != _app.Status.EngineGeneration) return;
             int robotIndex = -1;
@@ -346,17 +364,24 @@ namespace WarehouseGridSimulation.Skia.UI
                     break;
                 }
             }
+            double now = _navStopwatch.Elapsed.TotalSeconds;
             lock (_targetsLock)
             {
                 if (completed.Success && robotIndex >= 0 && robotIndex < _multiTargets.Count)
                 {
                     _multiTargets[robotIndex] = new Point(completed.Target.X, completed.Target.Y);
                     _pendingReassignRobots.Remove(completed.RobotId);
+                    _retryFailureCounts.Remove(completed.RobotId);
+                    _nextRetryAllowedTime.Remove(completed.RobotId);
                     TotalGoalsReached++;
                 }
                 else
                 {
                     _pendingReassignRobots.Add(completed.RobotId);
+                    int failCount = _retryFailureCounts.TryGetValue(completed.RobotId, out int c) ? c + 1 : 1;
+                    _retryFailureCounts[completed.RobotId] = failCount;
+                    double backoff = Math.Min(1.0, 0.2 * failCount);
+                    _nextRetryAllowedTime[completed.RobotId] = now + backoff;
                 }
                 _reassigningRobots.Remove(completed.RobotId);
             }
@@ -364,26 +389,49 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void RetryPendingReassignments()
         {
-            // 以固定节流周期重试受阻的无尽模式重分配。
+            // 以固定节流周期和自适应退避重试受阻的无尽模式重分配。
             double now = _navStopwatch.Elapsed.TotalSeconds;
-            if (now - _lastRetryTimestampSeconds < 0.5) return;
+            if (now - _lastRetryTimestampSeconds < 0.20) return;
             _lastRetryTimestampSeconds = now;
-            int[] pending;
-            lock (_targetsLock) pending = _pendingReassignRobots.ToArray();
-            foreach (int robotId in pending)
+
+            int[] readyRobots;
+            lock (_targetsLock)
+            {
+                readyRobots = _pendingReassignRobots
+                    .Where(id => !_reassigningRobots.Contains(id))
+                    .Where(id => !_nextRetryAllowedTime.TryGetValue(id, out double t) || now >= t)
+                    .Take(12)
+                    .ToArray();
+            }
+
+            foreach (int robotId in readyRobots)
             {
                 var robot = _app.Robots.FirstOrDefault(item => item.Id == robotId);
-                if (robot != null) OnRobotDestinationReached(new RobotDestinationReachedEvent(_app.Status.EngineGeneration, robotId, robot.GridPosition));
+                if (robot != null)
+                {
+                    OnRobotDestinationReached(new RobotDestinationReachedEvent(_app.Status.EngineGeneration, robotId, robot.GridPosition));
+                }
             }
         }
 
         private void RetryPendingRecoveries()
         {
-            if (_navStopwatch.Elapsed.TotalSeconds - _lastRecoveryRetryTimestampSeconds < 0.5) return;
-            _lastRecoveryRetryTimestampSeconds = _navStopwatch.Elapsed.TotalSeconds;
-            int[] pending;
-            lock (_targetsLock) pending = _pendingRecoveryRobots.Where(id => !_recoveryPlanningRobots.Contains(id)).ToArray();
-            foreach (int robotId in pending)
+            // 以固定节流周期和自适应退避重试待恢复路径的小车。
+            double now = _navStopwatch.Elapsed.TotalSeconds;
+            if (now - _lastRecoveryRetryTimestampSeconds < 0.20) return;
+            _lastRecoveryRetryTimestampSeconds = now;
+
+            int[] readyRobots;
+            lock (_targetsLock)
+            {
+                readyRobots = _pendingRecoveryRobots
+                    .Where(id => !_recoveryPlanningRobots.Contains(id))
+                    .Where(id => !_nextRetryAllowedTime.TryGetValue(id, out double t) || now >= t)
+                    .Take(12)
+                    .ToArray();
+            }
+
+            foreach (int robotId in readyRobots)
             {
                 int index = FindRobotIndex(robotId);
                 var targets = MultiTargets;

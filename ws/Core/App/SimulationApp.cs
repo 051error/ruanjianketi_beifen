@@ -20,7 +20,7 @@ namespace WarehouseGridSimulation.Core.App
         private SimulationEngine _engine;
         private long _engineGeneration;
         private bool _backgroundWorkerEnabled;
-        private ThreeGridDelayReleaseMode _delayReleaseMode = ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival;
+        private ThreeGridDelayReleaseMode _delayReleaseMode = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination;
 
         public SimulationSessionManager SessionManager { get; } = new SimulationSessionManager();
         public FleetCoordinationService CoordinationService { get; } = new FleetCoordinationService();

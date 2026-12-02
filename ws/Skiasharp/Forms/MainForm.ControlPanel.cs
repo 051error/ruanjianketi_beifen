@@ -406,7 +406,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             _chkEndlessMode = new CheckBox();
             _chkEndlessMode.Text = "开启无尽模式 (持续对角巡航)";
             _chkEndlessMode.Font = new Font("Microsoft YaHei", 9f);
-            _chkEndlessMode.Checked = false;
+            _chkEndlessMode.Checked = true;
             _chkEndlessMode.ForeColor = Color.FromArgb(180, 80, 0);
             _chkEndlessMode.Location = new Point(14, mY);
             _chkEndlessMode.Size = new Size(250, 24);

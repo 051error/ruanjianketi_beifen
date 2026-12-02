@@ -225,12 +225,13 @@ namespace WarehouseGridSimulation.Core.Motion
             bool isFlyByNode = !isFinalNode && !isAuthorizedSegmentEnd && !isNextTurn && !isHomeDocking;
 
             // 2. 检查是否到达当前节点容差范围或穿过通过点
+            bool isStopped = robot.LinearVelocity <= robot.Config.SpeedTolerance;
             if (isFinalNode)
             {
-                // 到达最终目标点：当满足停靠精细距离容差且线速度降至容差内时宣告完成
-                if (dist <= 0.01f || projRemaining <= 0.003f)
+                // 到达最终目标点：当满足停靠精细距离容差且线速度降至容差内时宣告完成 (停稳后支持 0.035m 离散微过冲放行)
+                if ((dist <= 0.012f || (projRemaining <= 0.003f && dist <= 0.015f)) || (isStopped && dist <= 0.035f))
                 {
-                    if (robot.LinearVelocity <= robot.Config.SpeedTolerance)
+                    if (isStopped)
                     {
                         IsPathCompleted = true;
                         _dockingPid.Reset();
@@ -242,10 +243,12 @@ namespace WarehouseGridSimulation.Core.Motion
             else if (isAuthorizedSegmentEnd || isNextTurn || isHomeDocking)
             {
                 // 授权终点、前方拐弯或就近归正锚点：严格由当前 PID 纵向纠偏对准在当前栅格中心并停稳
-                bool isDocked = (dist <= 0.008f) || (projRemaining <= 0.003f && dist <= 0.012f);
+                // 关键防死锁：仅在小车彻底静止停稳后，非归正段宽容放行微小离散过冲 (0.035m)，顺畅推进目标节点
+                bool isDocked = (dist <= 0.008f) || (projRemaining <= 0.003f && dist <= 0.012f) ||
+                                (!isHomeDocking && isStopped && dist <= 0.035f);
                 if (isDocked)
                 {
-                    if (robot.LinearVelocity <= robot.Config.SpeedTolerance)
+                    if (isStopped)
                     {
                         _dockingPid.Reset();
 
@@ -366,7 +369,8 @@ namespace WarehouseGridSimulation.Core.Motion
                     _dockingPid.MinOutput = 0f;
 
                     float targetSpeed = _dockingPid.Compute(projRemaining, dt);
-                    float stepMove = Math.Clamp(targetSpeed * dt, 0.001f, projRemaining);
+                    float maxStep = Math.Max(0.001f, projRemaining);
+                    float stepMove = Math.Clamp(targetSpeed * dt, 0.001f, maxStep);
                     return RobotCommand.Move(stepMove);
                 }
 

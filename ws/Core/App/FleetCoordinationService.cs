@@ -76,6 +76,26 @@ namespace WarehouseGridSimulation.Core.App
                     onApplied?.Invoke(false);
                     return;
                 }
+
+                var robot = capturedEngine.GetRobot(robotId);
+                // 时效性核验 1：规划起点必须与小车最新确认网格一致
+                if (robot.ConfirmedGrid != path[0])
+                {
+                    onApplied?.Invoke(false);
+                    return;
+                }
+
+                // 时效性核验 2：若路径包含后续前进节点，核验第一步前进目标当前是否已被其他车实际占领
+                if (path.Count > 1)
+                {
+                    var nextStep = path[1];
+                    if (capturedEngine.ReservationManager.OccupiedGrids.TryGetValue(nextStep, out int occ) && occ != robotId)
+                    {
+                        onApplied?.Invoke(false);
+                        return;
+                    }
+                }
+
                 bool loaded = capturedEngine.LoadRobotPathWithCentering(robotId, path, 0);
                 onApplied?.Invoke(loaded);
             });
@@ -102,24 +122,30 @@ namespace WarehouseGridSimulation.Core.App
             var startGrid = robot.ConfirmedGrid;
             var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
             var map = currentMap;
-            Task.Run(() =>
-            {
-                var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
+            RcsPlanningDispatcher.Default.EnqueuePlanningTask(
+                work: () =>
                 {
-                    TimeoutMilliseconds = 1500,
-                    WhcaWindowK = 18,
-                    EcbsSuboptimality = 1.30,
-                    IsDynamicBlocked = point => dynamicObstacles.Contains(point)
-                });
-                if (result.Success && result.AgentPaths?.Count > 0)
-                {
-                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
-                }
-                else
+                    var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
+                    {
+                        TimeoutMilliseconds = 1500,
+                        WhcaWindowK = 18,
+                        EcbsSuboptimality = 1.30,
+                        IsDynamicBlocked = point => dynamicObstacles.Contains(point)
+                    });
+                    if (result.Success && result.AgentPaths?.Count > 0)
+                    {
+                        QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
+                    }
+                    else
+                    {
+                        onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false));
+                    }
+                },
+                onExpired: () =>
                 {
                     onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false));
-                }
-            });
+                },
+                maxQueueWaitMilliseconds: 10000.0);
             return true;
         }
 
@@ -143,24 +169,30 @@ namespace WarehouseGridSimulation.Core.App
             var startGrid = robot.ConfirmedGrid;
             var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
             var map = currentMap;
-            Task.Run(() =>
-            {
-                var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
+            RcsPlanningDispatcher.Default.EnqueuePlanningTask(
+                work: () =>
                 {
-                    TimeoutMilliseconds = 1500,
-                    WhcaWindowK = 18,
-                    EcbsSuboptimality = 1.30,
-                    IsDynamicBlocked = point => dynamicObstacles.Contains(point)
-                });
-                if (result.Success && result.AgentPaths?.Count > 0)
-                {
-                    QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
-                }
-                else
+                    var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
+                    {
+                        TimeoutMilliseconds = 1500,
+                        WhcaWindowK = 18,
+                        EcbsSuboptimality = 1.30,
+                        IsDynamicBlocked = point => dynamicObstacles.Contains(point)
+                    });
+                    if (result.Success && result.AgentPaths?.Count > 0)
+                    {
+                        QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
+                    }
+                    else
+                    {
+                        onCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, false));
+                    }
+                },
+                onExpired: () =>
                 {
                     onCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, false));
-                }
-            });
+                },
+                maxQueueWaitMilliseconds: 10000.0);
             return true;
         }
 

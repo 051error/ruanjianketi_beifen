@@ -43,9 +43,9 @@ namespace WarehouseGridSimulation.Core.Engine
         public bool AutoReplanningOnDeadlock { get; set; } = true;
 
         /// <summary>
-        /// 三格移动闭塞延迟释放策略模式 (默认到达目标点后释放除终点外的所有资源，作为当前多机调度的预约机制)。
+        /// 三格移动闭塞延迟释放策略模式 (默认到达目标点后持续保留身后上一格占用保护，杜绝后车追尾)。
         /// </summary>
-        public ThreeGridDelayReleaseMode DelayReleaseMode { get; set; } = ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival;
+        public ThreeGridDelayReleaseMode DelayReleaseMode { get; set; } = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination;
 
         /// <summary>
         /// 局部死锁自愈无解时，是否允许自动升级触发全局全机群时空协同重规划 (Tier 3 保底机制)。
