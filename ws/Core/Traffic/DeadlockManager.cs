@@ -133,9 +133,9 @@ namespace WarehouseGridSimulation.Core.Traffic
     /// </summary>
     public sealed class DeadlockManager
     {
-        public double StallThresholdSeconds { get; set; } = 1.2;
-        public double DeadlockConfirmationSeconds { get; set; } = 0.8;
-        public double LongWaitThresholdSeconds { get; set; } = 2.5;
+        public double StallThresholdSeconds { get; set; } = 2.0;
+        public double DeadlockConfirmationSeconds { get; set; } = 1.2;
+        public double LongWaitThresholdSeconds { get; set; } = 3.5;
 
         private readonly Dictionary<int, double> _lastProgressTime = new Dictionary<int, double>();
         private readonly Dictionary<int, GridPoint> _lastProgressGrid = new Dictionary<int, GridPoint>();
@@ -223,12 +223,23 @@ namespace WarehouseGridSimulation.Core.Traffic
                 var controller = getController?.Invoke(waitingId);
                 if (controller == null || !controller.HasPath) continue;
 
-                // 查找该小车下一步尝试通行但尚未获准的网格
+                // 查找该小车下一步尝试通行但尚未获准的网格，或在全授权状态下正尝试抵达的当前目标网格
                 int nextIndex = controller.AuthorizedIndex + 1;
-                if (nextIndex >= controller.CurrentPath.Count) continue;
+                GridPoint nextGrid;
+                GridPoint fromGrid;
 
-                var nextGrid = controller.CurrentPath[nextIndex];
-                var fromGrid = controller.CurrentPath[controller.AuthorizedIndex];
+                if (nextIndex < controller.CurrentPath.Count)
+                {
+                    nextGrid = controller.CurrentPath[nextIndex];
+                    fromGrid = controller.CurrentPath[controller.AuthorizedIndex];
+                }
+                else
+                {
+                    // 消除盲区：小车虽全额获得路径授权，但若在当前目标网格或拐角前长时间停滞，必须将其受阻依赖建图
+                    int curIdx = Math.Clamp(controller.CurrentTargetIndex, 0, controller.CurrentPath.Count - 1);
+                    nextGrid = controller.CurrentPath[curIdx];
+                    fromGrid = curIdx > 0 ? controller.CurrentPath[curIdx - 1] : nextGrid;
+                }
 
                 // 2.1 检查目标栅格锁持有者
                 if (reservations.OccupiedGrids.TryGetValue(nextGrid, out int occHolder) && occHolder != waitingId)
@@ -324,10 +335,12 @@ namespace WarehouseGridSimulation.Core.Traffic
             }
 
             // 4. 真实死锁核验与持续时间确认
+            var currentLeadAgents = new HashSet<int>();
             var confirmedDeadlocks = new List<DeadlockCycle>();
             foreach (var cycle in detectedCycles)
             {
                 int leadAgent = cycle[0];
+                currentLeadAgents.Add(leadAgent);
                 if (!_deadlockCycleStartTime.TryGetValue(leadAgent, out double startTime) || startTime <= 0.001)
                 {
                     startTime = currentSimSeconds;
@@ -356,6 +369,13 @@ namespace WarehouseGridSimulation.Core.Traffic
                     confirmedDeadlocks.Add(dlCycle);
                     report.DeadlockCycles.Add(dlCycle);
                 }
+            }
+
+            // 关键漏洞修复：及时清理已自行疏解的历史死锁环时间记录，杜绝后续误用陈旧时间戳导致防抖失效
+            var staleLeads = _deadlockCycleStartTime.Keys.Where(k => !currentLeadAgents.Contains(k)).ToList();
+            foreach (var staleKey in staleLeads)
+            {
+                _deadlockCycleStartTime.Remove(staleKey);
             }
 
             if (confirmedDeadlocks.Count > 0)

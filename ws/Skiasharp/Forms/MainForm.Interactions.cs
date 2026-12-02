@@ -49,11 +49,12 @@ namespace WarehouseGridSimulation.Skia.Forms
             // 确认选中小车进入人工接管状态。
             if (!_uiController.CanEnterManualOverride)
             {
-                MessageBox.Show(this, "请先在地图中选中一台机器人。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "请先在地图或状态列表中选中一台机器人。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             _uiController.EnterManualOverride();
             UpdateManualControlButtons();
+            UpdateSortingManualControlButtons();
             _skiaCanvas?.Invalidate();
         }
 
@@ -62,6 +63,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             // 退出人工接管并要求后续重新进行 MAPF 规划。
             _uiController.ExitManualOverride();
             UpdateManualControlButtons();
+            UpdateSortingManualControlButtons();
             _skiaCanvas?.Invalidate();
         }
 
@@ -76,12 +78,38 @@ namespace WarehouseGridSimulation.Skia.Forms
             }
         }
 
+        private void UpdateSortingManualControlButtons()
+        {
+            // 根据选中和人工接管状态更新分拣模式专属手动控制及删除按钮。
+            if (_btnSortingConfirmManual != null) _btnSortingConfirmManual.Enabled = _uiController.CanEnterManualOverride;
+            if (_btnSortingExitManual != null)
+            {
+                _btnSortingExitManual.Enabled = _uiController.CanExitManualOverride && !_uiController.IsManualExitAwaitingConfirmation;
+                _btnSortingExitManual.Text = _uiController.IsManualExitAwaitingConfirmation ? "归正至确认格..." : "退出手动控制";
+            }
+            if (_btnDeleteRobot != null)
+            {
+                _btnDeleteRobot.Enabled = _uiController.SelectedRobotId.HasValue;
+            }
+        }
+
         private void OnModeSelectedIndexChanged(object sender, EventArgs e)
         {
             // 切换右侧面板选择的仿真模式。
-            _uiController.SelectMode(_cmbMode.SelectedIndex == 1 ? SimulationMode.MultiRobot : SimulationMode.SingleRobot, GetSelectedRobotCount());
+            SimulationMode mode = _cmbMode.SelectedIndex switch
+            {
+                1 => SimulationMode.MultiRobot,
+                2 => SimulationMode.Sorting,
+                _ => SimulationMode.SingleRobot
+            };
+            _uiController.SelectMode(mode, GetSelectedRobotCount());
             UpdateModeControlsLayout();
             UpdateManualControlButtons();
+            UpdateSortingManualControlButtons();
+            if (mode == SimulationMode.Sorting)
+            {
+                UpdateRobotStatusList(true);
+            }
             _skiaCanvas?.Invalidate();
         }
 
@@ -90,6 +118,200 @@ namespace WarehouseGridSimulation.Skia.Forms
             // 更新多机算法专属参数区域。
             UpdateMultiAlgoParamsVisibility();
             _skiaCanvas?.Invalidate();
+        }
+
+        private void OnSortingAlgorithmSelectedIndexChanged(object sender, EventArgs e)
+        {
+            // 更新分拣算法专属参数区域。
+            UpdateSortingAlgoParamsVisibility();
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void HandleSortingRandomizeRobots()
+        {
+            // 随机重排分拣机群与目标点。
+            int currentCount = _app.Robots.Count > 0 ? _app.Robots.Count : 20;
+            _uiController.RandomizeMultiRobotFleet(currentCount);
+            UpdateRobotStatusList(true);
+            UpdateSortingManualControlButtons();
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void HandleStartSortingNavigation()
+        {
+            // 启动分拣机群协同导航调度。
+            var planner = _cmbSortingAlgorithm?.SelectedItem as IMultiAgentPathPlanner ?? MultiAgentPlannerRegistry.Default;
+            _uiController.StartMultiNavigation(planner, new MultiAgentPlanOptions
+            {
+                WhcaWindowK = (int)(_numSortingWhcaK?.Value ?? 18),
+                EcbsSuboptimality = (double)(_numSortingEcbsW?.Value ?? 1.30m),
+                TimeoutMilliseconds = 4000
+            });
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void HandleStopSortingNavigation()
+        {
+            // 停止分拣协同调度。
+            _uiController.StopMultiNavigation();
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void HandleAddRobot()
+        {
+            // 动态向分拣系统添加一台机器人。
+            int? newId = _uiController.AddRobot();
+            if (newId.HasValue)
+            {
+                _uiController.SelectRobot(newId.Value);
+                UpdateRobotStatusList(true);
+                UpdateSortingManualControlButtons();
+                _skiaCanvas?.Invalidate();
+            }
+            else
+            {
+                MessageBox.Show(this, "未能找到空闲非障碍栅格以添加新机器人！", "添加失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void HandleDeleteRobot()
+        {
+            // 从分拣系统中删除当前选中的机器人。
+            int? selId = _uiController.SelectedRobotId;
+            if (!selId.HasValue)
+            {
+                MessageBox.Show(this, "请先在机器人状态列表中选中要删除的机器人！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            var confirm = MessageBox.Show(this, $"确认从当前分拣机群中删除机器人 #{selId.Value} 吗？", "确认删除机器人", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (confirm == DialogResult.Yes)
+            {
+                _uiController.DeleteRobot(selId.Value);
+                UpdateRobotStatusList(true);
+                UpdateSortingManualControlButtons();
+                _skiaCanvas?.Invalidate();
+            }
+        }
+
+        private void OnGridRobotStatusSelectionChanged(object sender, EventArgs e)
+        {
+            // 列表选中项改变时将选中小车通知控制器，并触发状态监测 HUD 刷新。
+            if (_isUpdatingGridSelection) return;
+            if (_gridRobotStatus != null && _gridRobotStatus.SelectedRows.Count > 0)
+            {
+                var row = _gridRobotStatus.SelectedRows[0];
+                if (row.Tag is int robotId)
+                {
+                    _uiController.SelectRobot(robotId);
+                    UpdateManualControlButtons();
+                    UpdateSortingManualControlButtons();
+                    _skiaCanvas?.Invalidate();
+                    return;
+                }
+            }
+            _uiController.SelectRobot(null);
+            UpdateManualControlButtons();
+            UpdateSortingManualControlButtons();
+            _skiaCanvas?.Invalidate();
+        }
+
+        private void OnNumSortingSpeedValueChanged(object sender, EventArgs e)
+        {
+            float speed = (float)_numSortingSpeed.Value;
+            _uiController.AdjustRobotConfig(config => config.MaxLinearSpeed = speed);
+            int value = Math.Clamp((int)Math.Round(speed * 100f), _trackSortingSpeed.Minimum, _trackSortingSpeed.Maximum);
+            if (_trackSortingSpeed.Value != value) _trackSortingSpeed.Value = value;
+            if (_numSpeed != null && _numSpeed.Value != _numSortingSpeed.Value) _numSpeed.Value = _numSortingSpeed.Value;
+        }
+
+        private void OnTrackSortingSpeedScroll(object sender, EventArgs e)
+        {
+            decimal value = _trackSortingSpeed.Value / 100m;
+            if (_numSortingSpeed.Value != value) _numSortingSpeed.Value = value;
+        }
+
+        private void OnNumSortingAccelValueChanged(object sender, EventArgs e)
+        {
+            float acceleration = (float)_numSortingAccel.Value;
+            _uiController.AdjustRobotConfig(config => config.LinearAcceleration = acceleration);
+            int value = Math.Clamp((int)Math.Round(acceleration * 100f), _trackSortingAccel.Minimum, _trackSortingAccel.Maximum);
+            if (_trackSortingAccel.Value != value) _trackSortingAccel.Value = value;
+            if (_numAccel != null && _numAccel.Value != _numSortingAccel.Value) _numAccel.Value = _numSortingAccel.Value;
+        }
+
+        private void OnTrackSortingAccelScroll(object sender, EventArgs e)
+        {
+            decimal value = _trackSortingAccel.Value / 100m;
+            if (_numSortingAccel.Value != value) _numSortingAccel.Value = value;
+        }
+
+        private void OnNumSortingTurnSpeedValueChanged(object sender, EventArgs e)
+        {
+            float val = (float)_numSortingTurnSpeed.Value;
+            _uiController.AdjustRobotConfig(config => config.TurnSpeed = val * (float)Math.PI / 180f);
+            if (_trackSortingTurnSpeed != null)
+            {
+                int intVal = Math.Clamp((int)Math.Round(val), _trackSortingTurnSpeed.Minimum, _trackSortingTurnSpeed.Maximum);
+                if (_trackSortingTurnSpeed.Value != intVal) _trackSortingTurnSpeed.Value = intVal;
+            }
+            if (_numTurnSpeed != null && _numTurnSpeed.Value != _numSortingTurnSpeed.Value) _numTurnSpeed.Value = _numSortingTurnSpeed.Value;
+        }
+
+        private void OnTrackSortingTurnSpeedScroll(object sender, EventArgs e)
+        {
+            if (_numSortingTurnSpeed != null && _trackSortingTurnSpeed != null)
+            {
+                if (_numSortingTurnSpeed.Value != _trackSortingTurnSpeed.Value)
+                {
+                    _numSortingTurnSpeed.Value = _trackSortingTurnSpeed.Value;
+                }
+            }
+        }
+
+        private void OnNumSortingTurnAccelValueChanged(object sender, EventArgs e)
+        {
+            float val = (float)_numSortingTurnAccel.Value;
+            _uiController.AdjustRobotConfig(config => config.AngularAcceleration = val * (float)Math.PI / 180f);
+            if (_trackSortingTurnAccel != null)
+            {
+                int intVal = Math.Clamp((int)Math.Round(val), _trackSortingTurnAccel.Minimum, _trackSortingTurnAccel.Maximum);
+                if (_trackSortingTurnAccel.Value != intVal) _trackSortingTurnAccel.Value = intVal;
+            }
+            if (_numTurnAccel != null && _numTurnAccel.Value != _numSortingTurnAccel.Value) _numTurnAccel.Value = _numSortingTurnAccel.Value;
+        }
+
+        private void OnTrackSortingTurnAccelScroll(object sender, EventArgs e)
+        {
+            if (_numSortingTurnAccel != null && _trackSortingTurnAccel != null)
+            {
+                if (_numSortingTurnAccel.Value != _trackSortingTurnAccel.Value)
+                {
+                    _numSortingTurnAccel.Value = _trackSortingTurnAccel.Value;
+                }
+            }
+        }
+
+        private void HandleSortingResetLinearParams()
+        {
+            if (_numSortingSpeed != null) _numSortingSpeed.Value = 1.50m;
+            if (_numSortingAccel != null) _numSortingAccel.Value = 1.50m;
+            if (_numSpeed != null) _numSpeed.Value = 1.50m;
+            if (_numAccel != null) _numAccel.Value = 1.50m;
+        }
+
+        private void HandleSortingResetAngularParams()
+        {
+            if (_numSortingTurnSpeed != null) _numSortingTurnSpeed.Value = 180m;
+            if (_numSortingTurnAccel != null) _numSortingTurnAccel.Value = 360m;
+            if (_numTurnSpeed != null) _numTurnSpeed.Value = 180m;
+            if (_numTurnAccel != null) _numTurnAccel.Value = 360m;
+        }
+
+        private void HandleSortingResetParams()
+        {
+            HandleSortingResetLinearParams();
+            HandleSortingResetAngularParams();
+            HandleResetParams();
         }
 
         private void OnRobotCountSelectedIndexChanged(object sender, EventArgs e)
@@ -260,6 +482,11 @@ namespace WarehouseGridSimulation.Skia.Forms
             {
                 _uiController.HandleGridClick(clickedPoint);
                 UpdateManualControlButtons();
+                UpdateSortingManualControlButtons();
+                if (_uiController.CurrentMode == SimulationMode.Sorting)
+                {
+                    UpdateRobotStatusList(true);
+                }
                 _skiaCanvas?.Invalidate();
             }
         }

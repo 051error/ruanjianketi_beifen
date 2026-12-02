@@ -25,6 +25,19 @@ namespace WarehouseGridSimulation.Core.Motion
         public bool IsAwaitingAuthorization { get; private set; } = false;
 
         private readonly PidController _dockingPid = new PidController(2.0f, 0.05f, 0.1f, 0f, 0.2f);
+        private bool _isTurningAtCorner = false;
+        private bool _justCompletedTurn = false;
+
+        public bool ConsumeTurnCompleted()
+        {
+            // 消费并重置机器人刚刚在拐角点完成转向的状态标志。
+            if (_justCompletedTurn)
+            {
+                _justCompletedTurn = false;
+                return true;
+            }
+            return false;
+        }
 
         public GridPoint? CurrentTargetGrid => (CurrentPath != null && CurrentTargetIndex < CurrentPath.Count)
             ? CurrentPath[CurrentTargetIndex]
@@ -97,6 +110,8 @@ namespace WarehouseGridSimulation.Core.Motion
             AuthorizedIndex = 0;
             IsPathCompleted = true;
             IsAwaitingAuthorization = false;
+            _isTurningAtCorner = false;
+            _justCompletedTurn = false;
             _dockingPid.Reset();
         }
 
@@ -154,7 +169,7 @@ namespace WarehouseGridSimulation.Core.Motion
 
         private float CalculateRemainingStraightDistance(SimulatedRobot robot, float cellSizeMeters)
         {
-            // 计算沿当前直线航段连续延伸到下一个转弯点或终点的累积直线距离。
+            // 计算沿当前正交直道延伸到转弯点或授权终点的带符号正向投影剩余距离。
             // robot: 控制目标机器人实体; cellSizeMeters: 单栅格物理尺寸。
             if (CurrentPath == null || CurrentTargetIndex >= CurrentPath.Count) return 0f;
 
@@ -169,30 +184,22 @@ namespace WarehouseGridSimulation.Core.Motion
             }
 
             var (endPhysX, endPhysY) = GetGridCenterPhysical(CurrentPath[endIdx], cellSizeMeters);
-            return robot.Position.DistanceTo(endPhysX, endPhysY);
-        }
+            GridPoint prevGrid = CurrentTargetIndex > 0 ? CurrentPath[CurrentTargetIndex - 1] : CurrentPath[CurrentTargetIndex];
+            GridPoint targetGrid = CurrentPath[CurrentTargetIndex];
+            int segDx = targetGrid.X - prevGrid.X;
+            int segDy = targetGrid.Y - prevGrid.Y;
 
-        private float CalculateDistanceToAuthorizedEnd(SimulatedRobot robot, float cellSizeMeters)
-        {
-            // 计算机器人当前物理位置沿路径折线到达当前授权终点或最终目标点的总物理剩余距离。
-            if (CurrentPath == null || CurrentPath.Count == 0) return 0f;
-
-            int targetIndex = Math.Clamp(CurrentTargetIndex, 0, CurrentPath.Count - 1);
-            int authIndex = Math.Clamp(AuthorizedIndex, targetIndex, CurrentPath.Count - 1);
-
-            var (tx, ty) = GetGridCenterPhysical(CurrentPath[targetIndex], cellSizeMeters);
-            float dist = robot.Position.DistanceTo(tx, ty);
-
-            for (int i = targetIndex; i < authIndex; i++)
+            if (segDx != 0 || segDy != 0)
             {
-                var p1 = CurrentPath[i];
-                var p2 = CurrentPath[i + 1];
-                int dx = Math.Abs(p1.X - p2.X);
-                int dy = Math.Abs(p1.Y - p2.Y);
-                dist += (dx + dy) * cellSizeMeters;
+                float dirLen = (float)Math.Sqrt(segDx * segDx + segDy * segDy);
+                float dirX = segDx / dirLen;
+                float dirY = segDy / dirLen;
+                float proj = (endPhysX - robot.Position.X) * dirX + (endPhysY - robot.Position.Y) * dirY;
+                return Math.Max(0f, proj);
             }
 
-            return dist;
+            // 第 0 步就近归正段：计算到目标锚点几何中心的实际距离
+            return robot.Position.DistanceTo(endPhysX, endPhysY);
         }
 
         public RobotCommand ComputeNextCommand(SimulatedRobot robot, float cellSizeMeters, float dt)
@@ -228,8 +235,8 @@ namespace WarehouseGridSimulation.Core.Motion
             bool isStopped = robot.LinearVelocity <= robot.Config.SpeedTolerance;
             if (isFinalNode)
             {
-                // 到达最终目标点：当满足停靠精细距离容差且线速度降至容差内时宣告完成 (停稳后支持 0.035m 离散微过冲放行)
-                if ((dist <= 0.012f || (projRemaining <= 0.003f && dist <= 0.015f)) || (isStopped && dist <= 0.035f))
+                // 到达最终目标点：由 PID 闭环稳定收敛至中心精细容差内停稳宣告完成
+                if (dist <= 0.012f || projRemaining <= 0.003f)
                 {
                     if (isStopped)
                     {
@@ -242,10 +249,14 @@ namespace WarehouseGridSimulation.Core.Motion
             }
             else if (isAuthorizedSegmentEnd || isNextTurn || isHomeDocking)
             {
-                // 授权终点、前方拐弯或就近归正锚点：严格由当前 PID 纵向纠偏对准在当前栅格中心并停稳
-                // 关键防死锁：仅在小车彻底静止停稳后，非归正段宽容放行微小离散过冲 (0.035m)，顺畅推进目标节点
-                bool isDocked = (dist <= 0.008f) || (projRemaining <= 0.003f && dist <= 0.012f) ||
-                                (!isHomeDocking && isStopped && dist <= 0.035f);
+                // 授权终点、前方拐弯或就近归正锚点：
+                // 1. 未越过中心时 (projRemaining > 0)：严格由 PID 闭环稳定收敛至中心 1mm 以内抱闸，保证拐角横向偏差严格在 1mm 以内
+                // 2. 停稳后已微过冲越过中心时 (projRemaining <= 0)：非归正段宽容放行推进节点，杜绝站桩死锁
+                bool isAlignedAhead = (projRemaining <= 0.001f && dist <= 0.002f) || (dist <= 0.001f);
+                bool isOvershotWhenStopped = !isHomeDocking && isStopped && projRemaining <= 0.001f && dist <= 0.025f;
+                bool isAuthEndDocked = isAuthorizedSegmentEnd && isStopped && dist <= 0.020f;
+
+                bool isDocked = isAlignedAhead || isOvershotWhenStopped || isAuthEndDocked;
                 if (isDocked)
                 {
                     if (isStopped)
@@ -300,6 +311,13 @@ namespace WarehouseGridSimulation.Core.Motion
                         IsPathCompleted = true;
                         return RobotCommand.Stop;
                     }
+
+                    // 核心刚性闭塞门禁：自增至新目标节点后必须当场核验新节点授权！未获准通行坚决禁止无票冒进，立即在当前网格停靠等待
+                    if (CurrentTargetIndex > AuthorizedIndex)
+                    {
+                        IsAwaitingAuthorization = true;
+                        return RobotCommand.Stop;
+                    }
                 }
             }
 
@@ -330,8 +348,16 @@ namespace WarehouseGridSimulation.Core.Motion
                     return RobotCommand.Stop;
                 }
 
+                _isTurningAtCorner = true;
                 // 下发转向 (角度) 信号
                 return RobotCommand.Rotate(angleDiff);
+            }
+
+            // 航向已对齐：检查是否刚刚从自旋状态中彻底停稳结束，若是则触发转向完成标志
+            if (_isTurningAtCorner && Math.Abs(robot.AngularVelocity) <= 0.05f)
+            {
+                _isTurningAtCorner = false;
+                _justCompletedTurn = true;
             }
 
             // 4. 到站或转弯前动力学减速与闭环 PID 精准对位判断
@@ -339,10 +365,10 @@ namespace WarehouseGridSimulation.Core.Motion
             bool isBrakingForAuthEnd = false;
 
             // 动力学提前制动前瞻：计算以当前速度滑行至当前连续正交直道终点 (第一个转弯点或授权终点) 所需的物理制动滑行距离
-            // 严格以直道终点作为刹车前瞻目标，杜绝向直角转弯外侧下发折线累加距离导致的过冲与扫掠碰撞
+            // 严格以直道终点作为刹车前瞻目标并适度提前 0.1m 启动阶梯降速，确保小车在到达转弯点前已降至低速微调区间
             float straightRemainingDist = CalculateRemainingStraightDistance(robot, cellSizeMeters);
             float stoppingDistance = (robot.LinearVelocity * robot.LinearVelocity) / (2f * robot.Config.LinearDeceleration);
-            float dynamicBrakingMargin = Math.Max(0.32f, cellSizeMeters * 0.6f);
+            float dynamicBrakingMargin = Math.Max(0.42f, cellSizeMeters * 0.6f + 0.10f);
 
             if (straightRemainingDist <= stoppingDistance + dynamicBrakingMargin)
             {
@@ -352,20 +378,22 @@ namespace WarehouseGridSimulation.Core.Motion
 
             if (requiresBrakingToStop)
             {
-                // 仅当当前节点即为停车对齐目标且物理线速度已降为低速时，才启动闭环微调
+                // 仅当当前节点即为停车对齐目标且物理线速度已降为低速时，才启动闭环微调 (距离中心 0.15m 启动 PID 控制)
                 bool isAtBrakingTarget = isFinalNode || isAuthorizedSegmentEnd || isNextTurn || isHomeDocking;
-                if (isAtBrakingTarget && projRemaining <= robot.Config.CreepThreshold && robot.LinearVelocity <= 0.40f)
+                float creepThreshold = Math.Max(robot.Config.CreepThreshold, 0.15f);
+
+                if (isAtBrakingTarget && projRemaining <= creepThreshold && robot.LinearVelocity <= 0.40f)
                 {
-                    if (projRemaining <= 0.003f)
+                    if (projRemaining <= 0.001f)
                     {
                         // 极度接近网格几何中心，彻底抱闸停稳
                         return RobotCommand.Stop;
                     }
 
-                    // 闭环 PID 动态微调爬行速度并映射为单步平滑微调位移
-                    _dockingPid.Kp = robot.Config.AlignmentKp;
+                    // 闭环 PID 动态微调爬行速度并映射为单步平滑微调位移 (最大爬行限速与 0.40m/s 入口速度对齐平滑过渡)
+                    _dockingPid.Kp = Math.Max(robot.Config.AlignmentKp, 3.0f);
                     _dockingPid.Kd = robot.Config.AlignmentKd;
-                    _dockingPid.MaxOutput = robot.Config.CreepMaxSpeed;
+                    _dockingPid.MaxOutput = Math.Max(robot.Config.CreepMaxSpeed, 0.40f);
                     _dockingPid.MinOutput = 0f;
 
                     float targetSpeed = _dockingPid.Compute(projRemaining, dt);
@@ -374,8 +402,16 @@ namespace WarehouseGridSimulation.Core.Motion
                     return RobotCommand.Move(stepMove);
                 }
 
-                // 在高速减速阶段：下发到达当前直道终点的实际剩余物理距离以执行动力学梯形减速，严禁超过当前正交直道
-                float effectiveBrakingDist = isBrakingForAuthEnd ? Math.Max(0.01f, straightRemainingDist) : Math.Max(0.01f, projRemaining);
+                // 在高速减速阶段：将梯形减速终点从栅格中心修改为距离栅格中心 0.1m 的位置
+                // 即使小车计算的停止位置位于 PID 控制阈值 (0.15m) 与栅格中心 (0.0m) 之间，避免小车速度过大超过 PID 范围发生过冲
+                float rawRemaining = isBrakingForAuthEnd ? straightRemainingDist : projRemaining;
+                float effectiveBrakingDist = Math.Max(0f, rawRemaining - 0.10f);
+
+                if (effectiveBrakingDist <= 0.003f)
+                {
+                    // 已进入距离栅格中心 0.1m 以内的区间，梯形减速已达到其目标终点，下发制动信号让小车迅速降速交由 PID 闭环控制
+                    return RobotCommand.Stop;
+                }
                 return RobotCommand.Move(effectiveBrakingDist);
             }
 

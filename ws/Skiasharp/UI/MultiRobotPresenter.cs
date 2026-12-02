@@ -130,6 +130,30 @@ namespace WarehouseGridSimulation.Skia.UI
             }
         }
 
+        public void SyncTargetsWithRobots()
+        {
+            // 当机群中动态增删机器人时，同步刷新或补全对应目标点。
+            var map = _app.CurrentMap;
+            if (map == null) return;
+            lock (_targetsLock)
+            {
+                var usedTargets = new HashSet<GridPoint>(_multiTargets.Select(p => new GridPoint(p.X, p.Y)));
+                while (_multiTargets.Count < _app.Robots.Count)
+                {
+                    int idx = _multiTargets.Count;
+                    var robot = _app.Robots[idx];
+                    var target = FindDiagonalTarget(robot.GridPosition, usedTargets, map);
+                    usedTargets.Add(target);
+                    _multiTargets.Add(new Point(target.X, target.Y));
+                }
+                while (_multiTargets.Count > _app.Robots.Count)
+                {
+                    _multiTargets.RemoveAt(_multiTargets.Count - 1);
+                }
+            }
+            PublishStatus($"机群: {_app.Robots.Count}台 | 目标: {MultiTargets.Count}个 (就绪待命)", UiStatusTone.Success);
+        }
+
         public void HandleStartMultiNavigation(IMultiAgentPathPlanner planner, MultiAgentPlanOptions options)
         {
             // 规划并启动当前机群的协同导航。
@@ -389,9 +413,9 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void RetryPendingReassignments()
         {
-            // 以固定节流周期和自适应退避重试受阻的无尽模式重分配。
+            // 以 1.0 秒节流周期和自适应退避重试受阻的无尽模式重分配，给物理路段预留充分移出时间。
             double now = _navStopwatch.Elapsed.TotalSeconds;
-            if (now - _lastRetryTimestampSeconds < 0.20) return;
+            if (now - _lastRetryTimestampSeconds < 1.0) return;
             _lastRetryTimestampSeconds = now;
 
             int[] readyRobots;
@@ -400,7 +424,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 readyRobots = _pendingReassignRobots
                     .Where(id => !_reassigningRobots.Contains(id))
                     .Where(id => !_nextRetryAllowedTime.TryGetValue(id, out double t) || now >= t)
-                    .Take(12)
+                    .Take(6)
                     .ToArray();
             }
 
@@ -416,9 +440,9 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void RetryPendingRecoveries()
         {
-            // 以固定节流周期和自适应退避重试待恢复路径的小车。
+            // 以 1.0 秒节流周期和自适应退避重试待恢复路径的小车。
             double now = _navStopwatch.Elapsed.TotalSeconds;
-            if (now - _lastRecoveryRetryTimestampSeconds < 0.20) return;
+            if (now - _lastRecoveryRetryTimestampSeconds < 1.0) return;
             _lastRecoveryRetryTimestampSeconds = now;
 
             int[] readyRobots;
@@ -427,7 +451,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 readyRobots = _pendingRecoveryRobots
                     .Where(id => !_recoveryPlanningRobots.Contains(id))
                     .Where(id => !_nextRetryAllowedTime.TryGetValue(id, out double t) || now >= t)
-                    .Take(12)
+                    .Take(6)
                     .ToArray();
             }
 

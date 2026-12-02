@@ -23,9 +23,9 @@ namespace WarehouseGridSimulation.Core.Engine
         public int LookaheadAuthorizationSteps { get; set; } = 4;
 
         /// <summary>
-        /// 远端预约持有但未取得确认栅格进展时的释放阈值（秒）。
+        /// 远端预约持有但未取得确认栅格进展时的释放阈值（秒，设为 4.0 秒充分避免正常行车与转弯微调期间误撤销锁）。
         /// </summary>
-        public float ReservationProgressTimeoutSeconds { get; set; } = 1.5f;
+        public float ReservationProgressTimeoutSeconds { get; set; } = 4.0f;
 
         /// <summary>
         /// 触发拥堵簇局部协同恢复所需的最少停滞车辆数。
@@ -43,14 +43,19 @@ namespace WarehouseGridSimulation.Core.Engine
         public bool AutoReplanningOnDeadlock { get; set; } = true;
 
         /// <summary>
+        /// 周期性死锁拓扑诊断执行时间间隔 (秒)，默认根据运行模式自适应 (后台独立工作线程模式为 1.0 秒，离散单步测试模式为 0.2 秒)。
+        /// </summary>
+        public float? DeadlockCheckIntervalSeconds { get; set; } = null;
+
+        /// <summary>
         /// 三格移动闭塞延迟释放策略模式 (默认到达目标点后持续保留身后上一格占用保护，杜绝后车追尾)。
         /// </summary>
         public ThreeGridDelayReleaseMode DelayReleaseMode { get; set; } = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination;
 
         /// <summary>
-        /// 局部死锁自愈无解时，是否允许自动升级触发全局全机群时空协同重规划 (Tier 3 保底机制)。
+        /// 局部死锁自愈无解时，是否允许自动升级触发全局全机群时空协同重规划 (默认禁用，防止运行时自动打断全图正常行驶机群导致碰撞)。
         /// </summary>
-        public bool EnableGlobalReplanningOnDeadlock { get; set; } = true;
+        public bool EnableGlobalReplanningOnDeadlock { get; set; } = false;
 
         /// <summary>
         /// 全局协同重规划触发防抖冷却时间 (秒)，避免高密度拥堵下连续高频触发全局重算。

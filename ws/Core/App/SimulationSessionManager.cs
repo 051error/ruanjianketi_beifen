@@ -66,16 +66,23 @@ namespace WarehouseGridSimulation.Core.App
 
         public bool ResetPrimaryRobotToInitialPose(SimulationEngine engine, GridMap currentMap, MapData currentMapData, out GridPoint initialGrid)
         {
-            // 将首台机器人复位到地图定义的初始位姿。
+            // 将机群完全重置为单机器人并部署于地图定义的初始位姿。
             // currentMapData: 当前地图元数据; initialGrid: 返回复位使用的初始栅格。
             initialGrid = new GridPoint(currentMapData?.InitialRobots?.FirstOrDefault()?.X ?? 15, currentMapData?.InitialRobots?.FirstOrDefault()?.Y ?? 27);
-            var robot = engine?.Robots.FirstOrDefault();
-            if (robot == null || currentMap == null) return false;
-            engine.CancelNavigation(robot.Id);
-            float cellSize = currentMap.CellSizeMeters;
-            robot.TeleportForReset(new Pose2D((initialGrid.X + 0.5f) * cellSize, (initialGrid.Y + 0.5f) * cellSize, -(float)Math.PI * 0.5f));
-            engine.ReservationManager.ReleaseRobotReservations(robot.Id, robot.ConfirmedGrid);
-            engine.PublishSnapshot();
+            if (engine == null || currentMap == null) return false;
+
+            // 取消当前所有机器人的导航
+            foreach (var r in engine.Robots)
+            {
+                engine.CancelNavigation(r.Id);
+            }
+
+            string initialOrientation = currentMapData?.InitialRobots?.FirstOrDefault()?.Orientation ?? "Up";
+            float initialHeading = ParseHeading(initialOrientation);
+            int primaryId = currentMapData?.InitialRobots?.FirstOrDefault()?.Id ?? 1;
+
+            var singleRobot = new SimulatedRobot(primaryId, initialGrid, initialHeading, currentMap.CellSizeMeters);
+            engine.SetRobots(new[] { singleRobot });
             return true;
         }
 

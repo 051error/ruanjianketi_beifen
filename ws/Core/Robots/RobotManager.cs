@@ -62,6 +62,19 @@ namespace WarehouseGridSimulation.Core.Robots
             _manualExitAwaitingConfirmationRobotIds.Clear();
         }
 
+        public bool RemoveRobot(int robotId)
+        {
+            // 从机群管理器移除指定编号的机器人实体。
+            // robotId: 目标机器人编号。
+            var robot = GetRobot(robotId);
+            if (robot == null) return false;
+            _robots.Remove(robot);
+            _robotPathSessionVersions.Remove(robotId);
+            _manualOverrideRobotIds.Remove(robotId);
+            _manualExitAwaitingConfirmationRobotIds.Remove(robotId);
+            return true;
+        }
+
         public SimulatedRobot GetRobot(int robotId)
         {
             // 获取指定编号的机器人实体对象。

@@ -26,8 +26,8 @@ namespace WarehouseGridSimulation.Skia.UI
         public int? SelectedRobotId { get; private set; } = 1;
         public int? ManualOverrideRobotId { get; private set; }
         public bool IsManualExitAwaitingConfirmation => ManualOverrideRobotId.HasValue && _app.IsManualExitAwaitingConfirmation(ManualOverrideRobotId.Value);
-        public bool CanEnterManualOverride => CurrentMode == SimulationMode.MultiRobot && SelectedRobotId.HasValue && !ManualOverrideRobotId.HasValue;
-        public bool CanExitManualOverride => CurrentMode == SimulationMode.MultiRobot && ManualOverrideRobotId.HasValue;
+        public bool CanEnterManualOverride => CurrentMode != SimulationMode.SingleRobot && SelectedRobotId.HasValue && !ManualOverrideRobotId.HasValue;
+        public bool CanExitManualOverride => CurrentMode != SimulationMode.SingleRobot && ManualOverrideRobotId.HasValue;
         public Point? SelectedTarget => _singleRobotPresenter.SelectedTarget;
         public IReadOnlyList<Point> MultiTargets => _multiRobotPresenter.MultiTargets;
         public double MultiNavigationElapsedSeconds => _multiRobotPresenter.NavElapsedTime;
@@ -45,21 +45,61 @@ namespace WarehouseGridSimulation.Skia.UI
             _multiRobotPresenter = new MultiRobotPresenter(app, multiRobotView, notifications);
         }
 
+        public void SelectRobot(int? robotId)
+        {
+            // 设定当前在状态列表或视口中选中的机器人编号。
+            SelectedRobotId = robotId;
+        }
+
         public void SelectMode(SimulationMode mode, int defaultRobotCount)
         {
             // 切换运行模式并应用对应的初始状态。
-            // mode: 要进入的运行模式；defaultRobotCount: 初次进入多机模式时的默认数量。
+            // mode: 要进入的运行模式；defaultRobotCount: 初次进入多机或分拣模式时的默认数量。
             CurrentMode = mode;
-            if (mode != SimulationMode.MultiRobot) ExitManualOverride();
-            if (mode == SimulationMode.MultiRobot)
+            if (mode == SimulationMode.SingleRobot)
             {
-                if (_app.Robots.Count <= 1) _multiRobotPresenter.GenerateRandomRobots(defaultRobotCount);
-                SelectedRobotId = null;
+                ExitManualOverride();
+                StopMultiNavigation();
+                _multiRobotPresenter.ClearTargets();
+                ResetPrimaryRobotPosition();
+                SelectedRobotId = _app.PrimaryRobotId;
+                _singleRobotPresenter.ResetTarget();
                 return;
             }
-            SelectedRobotId = _app.PrimaryRobotId;
-            _multiRobotPresenter.ClearTargets();
-            ResetPrimaryRobotPosition();
+            if (_app.Robots.Count <= 1)
+            {
+                _multiRobotPresenter.GenerateRandomRobots(defaultRobotCount);
+            }
+            else
+            {
+                _multiRobotPresenter.SyncTargetsWithRobots();
+            }
+            SelectedRobotId = null;
+        }
+
+        public int? AddRobot()
+        {
+            // 在空闲网格新增一台机器人并同步多机/分拣目标分配。
+            if (!_app.TryFindFreeGrid(out var freeGrid)) return null;
+            int? newId = _app.AddRobot(freeGrid);
+            if (newId.HasValue && CurrentMode != SimulationMode.SingleRobot)
+            {
+                _multiRobotPresenter.SyncTargetsWithRobots();
+            }
+            return newId;
+        }
+
+        public bool DeleteRobot(int robotId)
+        {
+            // 移除指定机器人并安全清理其在调度系统中的资源。
+            if (ManualOverrideRobotId == robotId) ExitManualOverride();
+            if (SelectedRobotId == robotId) SelectedRobotId = null;
+            bool removed = _app.RemoveRobot(robotId);
+            if (removed && CurrentMode != SimulationMode.SingleRobot)
+            {
+                _multiRobotPresenter.SyncTargetsWithRobots();
+            }
+            return removed;
         }
 
         public void ChangeRobotCount(int count) => RandomizeMultiRobotFleet(count);
@@ -122,7 +162,7 @@ namespace WarehouseGridSimulation.Skia.UI
         {
             // 记录手动控制长按状态并立即下发控制意图。
             // action: 手动动作类型；active: 是否处于按下状态。
-            int? targetRobotId = CurrentMode == SimulationMode.MultiRobot ? ManualOverrideRobotId : SelectedRobotId ?? _app.PrimaryRobotId;
+            int? targetRobotId = CurrentMode != SimulationMode.SingleRobot ? ManualOverrideRobotId : SelectedRobotId ?? _app.PrimaryRobotId;
             if (!targetRobotId.HasValue) return;
             bool isAlreadyActive = action switch
             {
@@ -157,11 +197,11 @@ namespace WarehouseGridSimulation.Skia.UI
             var grid = new GridPoint(clickedPoint.X, clickedPoint.Y);
             if (_app.TryHitRobot(grid, out int robotId))
             {
-                SelectedRobotId = CurrentMode == SimulationMode.MultiRobot && SelectedRobotId == robotId ? null : robotId;
+                SelectedRobotId = (CurrentMode != SimulationMode.SingleRobot) && SelectedRobotId == robotId ? null : robotId;
                 return;
             }
             if (CurrentMode == SimulationMode.SingleRobot && !_app.CurrentMap.IsObstacle(grid)) _singleRobotPresenter.OnGridClicked(clickedPoint);
-            else if (CurrentMode == SimulationMode.MultiRobot) SelectedRobotId = null;
+            else if (CurrentMode != SimulationMode.SingleRobot) SelectedRobotId = null;
         }
 
         public void ResetPrimaryRobotPosition()

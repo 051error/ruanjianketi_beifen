@@ -102,6 +102,35 @@ namespace WarehouseGridSimulation.Core.Traffic
             _confirmedFootprints[robotId] = new List<GridPoint> { preserveGrid };
         }
 
+        public void UnregisterRobot(int robotId)
+        {
+            // 注销指定机器人的全部栅格预约、边通行权限及物理占用。
+            // robotId: 要注销的机器人编号。
+            var reservedKeysToRemove = new List<GridPoint>();
+            foreach (var kvp in _reservedGrids)
+            {
+                if (kvp.Value == robotId) reservedKeysToRemove.Add(kvp.Key);
+            }
+            foreach (var key in reservedKeysToRemove) _reservedGrids.Remove(key);
+
+            var edgeKeysToRemove = new List<long>();
+            foreach (var kvp in _reservedEdges)
+            {
+                if (kvp.Value == robotId) edgeKeysToRemove.Add(kvp.Key);
+            }
+            foreach (var key in edgeKeysToRemove) _reservedEdges.Remove(key);
+
+            var occupiedKeysToRemove = new List<GridPoint>();
+            foreach (var kvp in _occupiedGrids)
+            {
+                if (kvp.Value == robotId) occupiedKeysToRemove.Add(kvp.Key);
+            }
+            foreach (var key in occupiedKeysToRemove) _occupiedGrids.Remove(key);
+
+            _waitTimes.Remove(robotId);
+            _confirmedFootprints.Remove(robotId);
+        }
+
         public void ReleaseAuthorizationsAfter(int robotId, IReadOnlyList<GridPoint> path, int authorizedIndex)
         {
             // 释放指定路径授权边界之后的预约资源，保留当前物理占用与已确认安全航段。
@@ -323,6 +352,33 @@ namespace WarehouseGridSimulation.Core.Traffic
                 _reservedEdges.Remove(GetDirectedEdgeKey(twoStepsBehind, oneStepBehind));
                 _reservedEdges.Remove(GetUndirectedEdgeKey(twoStepsBehind, oneStepBehind));
             }
+        }
+
+        public void ReleasePreviousGridOnTurnCompleted(int robotId, GridPoint currentGrid)
+        {
+            // 当机器人完成原地自旋调向新航道且停稳时释放已脱离的身后上一网格物理占用与通道边锁。
+            // robotId: 目标机器人全局唯一编号; currentGrid: 机器人当前所在的拐角栅格坐标。
+            if (_confirmedFootprints.TryGetValue(robotId, out var footprints))
+            {
+                for (int i = 0; i < footprints.Count - 1; i++)
+                {
+                    var pastGrid = footprints[i];
+                    if (pastGrid != currentGrid)
+                    {
+                        if (_occupiedGrids.TryGetValue(pastGrid, out int occupant) && occupant == robotId)
+                        {
+                            _occupiedGrids.Remove(pastGrid);
+                        }
+
+                        _reservedEdges.Remove(GetDirectedEdgeKey(pastGrid, currentGrid));
+                        _reservedEdges.Remove(GetUndirectedEdgeKey(pastGrid, currentGrid));
+                    }
+                }
+
+                _confirmedFootprints[robotId] = new List<GridPoint> { currentGrid };
+            }
+
+            _occupiedGrids[currentGrid] = robotId;
         }
 
         public void ReleaseTrailOnDestinationReached(int robotId, GridPoint destinationGrid)

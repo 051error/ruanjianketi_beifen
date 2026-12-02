@@ -27,7 +27,7 @@ namespace WarehouseGridSimulation.Core.Robots
         public float HeadingTolerance { get; set; } = 0.01f; // 航向角对齐容差 (弧度，约0.57°高精度判停)
         public float SpeedTolerance { get; set; } = 0.05f; // 停止判定速度容差 (m/s)
 
-        public float CreepThreshold { get; set; } = 0.08f; // 切换到闭环精对准的剩余距离门限 (米)
+        public float CreepThreshold { get; set; } = 0.15f; // 切换到闭环精对准的剩余距离门限 (米，距离中心0.15m启动PID控制)
         public float CreepMaxSpeed { get; set; } = 0.2f; // 闭环低速对准阶段最大爬行线速度 (m/s)
         public float AlignmentKp { get; set; } = 2.0f; // 到站对齐纵向比例增益
         public float AlignmentKd { get; set; } = 0.1f; // 到站对齐纵向微分增益

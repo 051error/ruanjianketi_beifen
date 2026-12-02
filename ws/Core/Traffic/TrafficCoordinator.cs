@@ -28,6 +28,15 @@ namespace WarehouseGridSimulation.Core.Traffic
             _reservationProgressIndices.Remove(robotId);
         }
 
+        public void RemoveRobot(int robotId)
+        {
+            // 移除指定机器人的交通协调状态与看门狗记录。
+            // robotId: 机器人编号。
+            ResetProgressWatchdog(robotId);
+            _manualOverrideConfirmedGrids.Remove(robotId);
+            _manualExitStartConfirmedGrids.Remove(robotId);
+        }
+
         public void Clear()
         {
             // 清空所有机器人的预约进展看门狗记录与人工控制状态。

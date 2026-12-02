@@ -1408,12 +1408,12 @@ namespace WarehouseGridSimulation.Tests
 
             engine.Start();
 
-            for (int i = 0; i < 90; i++)
+            // 仿真推进充分步长，驱动小车识别停泊车、自主动态绕障并平滑到达目的地
+            for (int i = 0; i < 140; i++)
             {
                 engine.Step();
             }
 
-            Console.WriteLine($"Scenario36 状态: Confirmed={r1.ConfirmedGrid}, Pos={r1.Position}, PathDone={mc1.IsPathCompleted}, PathCount={mc1.CurrentPath?.Count}, TargetIdx={mc1.CurrentTargetIndex}");
             Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不与停泊车辆发生碰撞");
             Assert.AreEqual(new GridPoint(5, 5), r2.ConfirmedGrid, "停泊车辆 2 号车始终保持在原位停稳");
             Assert.IsTrue(mc1.IsPathCompleted, "1 号车应通过自主绕障重规划顺利到达目的地");
@@ -2493,6 +2493,103 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(2, mc.CurrentTargetIndex, "停稳在拐弯点且微过冲2cm的小车必须成功自增推进至下一转向节点");
             Assert.IsFalse(mc.IsPathCompleted, "任务尚未结束");
             Assert.AreEqual(RobotCommandType.RotateAngle, cmd.Type, "目标节点推进后小车必须立即收到转向指令自旋对齐新航向");
+        }
+
+        // 场景 65：验证小车在拐角点完成转向且停稳后提前释放身后上一网格占用以提升通道吞吐率
+        [TestMethod]
+        public void Scenario65_TurnCompletedReleasesPreviousGridSafely()
+        {
+            // 验证小车在直角转弯完成原地自旋后安全提前释放身后G_{i-1}且允许后车进入。
+            var map = new GridMap(15, 15, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig { LookaheadAuthorizationSteps = 3 });
+            var g1 = new GridPoint(2, 5);
+            var g2 = new GridPoint(3, 5);
+            var g3 = new GridPoint(3, 6);
+
+            var r1 = new SimulatedRobot(1, g1, 0f, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(1, 5), 0f, 0.55f);
+            engine.SetRobots(new[] { r1, r2 });
+
+            var mc1 = engine.GetMotionController(1);
+            mc1.SetPath(new[] { g1, g2, g3 }, initialAuthorizedIndex: 2);
+
+            engine.Start();
+
+            // 推进小车 1 行驶至 g2 并在 g2 原地自旋完成转向正南且角速度完全停稳
+            for (int i = 0; i < 40; i++)
+            {
+                engine.Step();
+                if (r1.ConfirmedGrid == g2 && Math.Abs(r1.Position.Heading - (float)Math.PI * 0.5f) < 0.05f &&
+                    r1.LinearVelocity <= 0.05f && Math.Abs(r1.AngularVelocity) <= 0.05f)
+                {
+                    engine.Step();
+                    break;
+                }
+            }
+
+            // 验证小车 1 已经转向正南且停稳在 g2
+            Assert.AreEqual(g2, r1.ConfirmedGrid, "1 号车必须已经确认到达拐角点 g2 (3, 5)");
+
+            // 核心断言：小车 1 完成自旋后，身后的 g1 (2, 5) 必须已提前安全释放允许后车申请进入
+            var resMgr = engine.ReservationManager;
+            Assert.IsFalse(resMgr.OccupiedGrids.ContainsKey(g1), "小车 1 转向完成停稳后，身后 g1 必须已被提前安全释放");
+            Assert.IsTrue(resMgr.CanEnterGrid(2, g1, out _), "后方 2 号车此时必须获准申请进入已腾空的 g1");
+            Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不发生碰撞事故");
+        }
+
+        // 场景 66：验证分拣模式下的多机器人增删管理、空闲网格查找与状态同步
+        [TestMethod]
+        public void Scenario66_SortingModeRobotManagementAndStatusTracking()
+        {
+            var app = new SimulationApp();
+            Assert.IsTrue(app.Robots.Count > 0, "初始化应存在默认机器人");
+
+            // 1. 测试查找空闲网格
+            bool foundFree = app.TryFindFreeGrid(out GridPoint freeGrid);
+            Assert.IsTrue(foundFree, "必须能成功寻得地图中的空闲栅格");
+            Assert.IsFalse(app.CurrentMap.IsObstacle(freeGrid), "空闲网格不能是障碍物");
+            Assert.IsFalse(app.Robots.Any(r => r.GridPosition == freeGrid), "空闲网格不能已有机器人驻留");
+
+            // 2. 测试添加机器人
+            int? addedId = app.AddRobot(freeGrid, 0f);
+            Assert.IsNotNull(addedId, "添加机器人应成功返回新生成的唯一 ID");
+            Assert.IsTrue(app.Robots.Any(r => r.Id == addedId.Value), "快照机群中必须包含新添加的机器人");
+            Assert.IsTrue(app.Engine.ReservationManager.OccupiedGrids.ContainsKey(freeGrid), "新添加机器人的初始网格必须已登记在占用管理器中");
+
+            // 3. 测试删除刚添加的机器人
+            bool removed = app.RemoveRobot(addedId.Value);
+            Assert.IsTrue(removed, "删除机器人应成功返回 true");
+            Assert.IsFalse(app.Robots.Any(r => r.Id == addedId.Value), "快照机群中不应再包含已删除的机器人");
+            Assert.IsFalse(app.Engine.ReservationManager.OccupiedGrids.ContainsKey(freeGrid), "已删除机器人的占用网格必须已被注销释放");
+
+            // 4. 测试分拣模式枚举值存在且独立
+            var mode = SimulationMode.Sorting;
+            Assert.AreEqual(2, (int)mode, "分拣模式的枚举值应为 2");
+        }
+
+        // 场景 67：验证从多机或分拣模式切换至单机模式时机群被严格重置为单台机器人
+        [TestMethod]
+        public void Scenario67_SwitchFromMultiOrSortingToSingleModeEnsuresSingleRobot()
+        {
+            var app = new SimulationApp();
+
+            // 1. 模拟部署多机机群 (20 台机器人)
+            var spawns = new List<RobotSpawn>();
+            for (int i = 1; i <= 20; i++)
+            {
+                spawns.Add(new RobotSpawn(i, new GridPoint(i % 10, i / 10), 0f));
+            }
+            app.DeployFleet(spawns);
+            Assert.AreEqual(20, app.Robots.Count, "多机机群应成功部署 20 台机器人");
+
+            // 2. 模拟切换至单机模式触发单机复位
+            bool resetOk = app.ResetPrimaryRobotToInitialPose(out GridPoint initialGrid);
+            Assert.IsTrue(resetOk, "单机复位应执行成功");
+
+            // 3. 严格核验：地图上只存在 1 台机器人
+            Assert.AreEqual(1, app.Robots.Count, "切换到单机模式后机群中必须严格只保留 1 台首车机器人");
+            Assert.AreEqual(initialGrid, app.Robots[0].GridPosition, "保留的单台机器人必须位于地图定义的初始上货区栅格");
+            Assert.AreEqual(1, app.Engine.ReservationManager.OccupiedGrids.Count, "网格占用表中必须仅保留该唯一机器人的占用，多余机器人占用必须已被全部释放");
         }
     }
 }

@@ -242,6 +242,62 @@ namespace WarehouseGridSimulation.Core.App
             return SessionManager.DeployFleet(spawns, _engine, CurrentMap);
         }
 
+        public bool TryFindFreeGrid(out GridPoint freeGrid)
+        {
+            // 在当前地图中寻找一个非障碍物且未被机器人占用的空闲栅格。
+            // freeGrid: 输出找到的空闲栅格坐标。
+            freeGrid = default;
+            if (CurrentMap == null || _engine == null) return false;
+
+            // 优先检查未占用的作业/待命站点
+            foreach (var st in CurrentMap.Stations)
+            {
+                if (!Robots.Any(r => r.GridPosition == st.Position))
+                {
+                    freeGrid = st.Position;
+                    return true;
+                }
+            }
+
+            // 遍历地图寻找空闲栅格 (带伪随机偏移增加分布自然度)
+            int total = CurrentMap.Width * CurrentMap.Height;
+            int startOffset = Random.Shared.Next(total);
+            for (int i = 0; i < total; i++)
+            {
+                int idx = (startOffset + i) % total;
+                var pt = new GridPoint(idx % CurrentMap.Width, idx / CurrentMap.Width);
+                if (!CurrentMap.IsObstacle(pt) && !Robots.Any(r => r.GridPosition == pt))
+                {
+                    freeGrid = pt;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public int? AddRobot(GridPoint grid, float heading = 0f, int? specifiedId = null)
+        {
+            // 在指定栅格添加新机器人并初始化其状态。
+            // grid: 初始栅格坐标；heading: 初始航向弧度；specifiedId: 可选指定编号。
+            if (_engine == null || CurrentMap == null) return null;
+            int nextId = specifiedId ?? (Robots.Count > 0 ? Robots.Max(r => r.Id) + 1 : 1);
+            if (Robots.Any(r => r.Id == nextId))
+            {
+                nextId = Robots.Max(r => r.Id) + 1;
+            }
+            var robot = new SimulatedRobot(nextId, grid, heading, CurrentMap.CellSizeMeters);
+            _engine.AddRobot(robot);
+            _engine.PublishSnapshot();
+            return nextId;
+        }
+
+        public bool RemoveRobot(int robotId)
+        {
+            // 从当前仿真引擎移除指定编号的机器人。
+            // robotId: 待移除的机器人编号。
+            return _engine?.RemoveRobot(robotId) ?? false;
+        }
+
         public MultiAgentPlanResult StartMultiRobotNavigation(IReadOnlyList<GridPoint> targets, IMultiAgentPathPlanner planner, MultiAgentPlanOptions options)
         {
             // 为当前机群规划并装载协同路径后启动仿真。

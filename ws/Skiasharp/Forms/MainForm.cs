@@ -54,6 +54,12 @@ namespace WarehouseGridSimulation.Skia.Forms
                 _cmbMultiAlgorithm.ValueMember = "Id";
                 _cmbMultiAlgorithm.DataSource = WarehouseGridSimulation.Core.Planning.MultiAgentPlannerRegistry.GetAll().ToList();
             }
+            if (_cmbSortingAlgorithm != null)
+            {
+                _cmbSortingAlgorithm.DisplayMember = "Name";
+                _cmbSortingAlgorithm.ValueMember = "Id";
+                _cmbSortingAlgorithm.DataSource = WarehouseGridSimulation.Core.Planning.MultiAgentPlannerRegistry.GetAll().ToList();
+            }
             _app.SetBackgroundWorkerEnabled(true);
 
             _stopwatch = Stopwatch.StartNew();
@@ -93,6 +99,10 @@ namespace WarehouseGridSimulation.Skia.Forms
                 CenterGridInView();
                 _firstLayout = false;
             }
+            if (_uiController?.CurrentMode == SimulationMode.Sorting)
+            {
+                UpdateSortingModeLayout();
+            }
         }
 
         private void CenterGridInView()
@@ -107,6 +117,8 @@ namespace WarehouseGridSimulation.Skia.Forms
             // 推进界面交互状态并请求下一帧窗口重绘。
             _uiController.MaintainFrameState();
             UpdateManualControlButtons();
+            UpdateSortingManualControlButtons();
+            UpdateRobotStatusList();
             _skiaCanvas?.Invalidate();
         }
 

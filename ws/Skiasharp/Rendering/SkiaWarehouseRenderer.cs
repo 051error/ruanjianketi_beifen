@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using SkiaSharp;
+using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Engine;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
@@ -10,15 +11,6 @@ using WarehouseGridSimulation.Core.Robots;
 
 namespace WarehouseGridSimulation.Skia.Rendering
 {
-    /// <summary>
-    /// 仿真运行模式。
-    /// </summary>
-    public enum SimulationMode
-    {
-        SingleRobot = 0,
-        MultiRobot = 1
-    }
-
     /// <summary>
     /// 基于 SkiaSharp 的仓储仿真渲染引擎。
     /// 负责高精度栅格地图、多机器人位姿底盘、路径轨迹、目标标记与双半透明 HUD 仪表卡片的光栅化渲染。
@@ -128,8 +120,8 @@ namespace WarehouseGridSimulation.Skia.Rendering
             // 6. 绘制所有机器人实体
             DrawRobots(canvas, snapshot, map, offsetX, offsetY, cellPixels, interpolationAlpha, selectedRobotId);
 
-            // 绘制机器人右上角编号徽标 (多机模式，或存在碰撞警示时显示红标)
-            if (snapshot?.Robots != null && (mode == SimulationMode.MultiRobot || snapshot.Robots.Any(r => r.HasCollided)))
+            // 绘制机器人右上角编号徽标 (多机模式与分拣模式，或存在碰撞警示时显示红标)
+            if (snapshot?.Robots != null && (mode != SimulationMode.SingleRobot || snapshot.Robots.Any(r => r.HasCollided)))
             {
                 DrawMultiRobotBadges(canvas, snapshot, map, offsetX, offsetY, cellPixels, interpolationAlpha);
             }
@@ -562,9 +554,12 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
                 DrawMinimizeButton(canvas, minBtnRect, isMinimized);
 
-                string modeDesc = (mode == SimulationMode.SingleRobot)
-                    ? "单机模式"
-                    : $"多机调度 ({snapshot?.Robots?.Count ?? 0}台)";
+                string modeDesc = mode switch
+                {
+                    SimulationMode.SingleRobot => "单机模式",
+                    SimulationMode.Sorting => $"分拣模式 ({snapshot?.Robots?.Count ?? 0}台)",
+                    _ => $"多机调度 ({snapshot?.Robots?.Count ?? 0}台)"
+                };
 
                 canvas.DrawText($"{map.Width} x {map.Height} 仓储栅格地图 ({modeDesc})", 20f, 32f, titlePaint);
 
@@ -584,6 +579,11 @@ namespace WarehouseGridSimulation.Skia.Rendering
                         _ => "闲置待命 (可改参数与点击寻路)"
                     };
                     canvas.DrawText($"状态机: {fsmDesc}", 20f, 112f, textPaint);
+                }
+                else if (mode == SimulationMode.Sorting)
+                {
+                    canvas.DrawText("分拣协同: 机器人列表管理、动态增删与状态监控", 20f, 92f, textPaint);
+                    canvas.DrawText("调度监控: 选中列表中机器人查看实时详细状态", 20f, 112f, textPaint);
                 }
                 else
                 {
@@ -647,8 +647,9 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
                 if (!showSingleRobotDetail)
                 {
-                    // 多机模式：未选中单车，显示整体状态
-                    canvas.DrawText("多机集群整体状态监测", cardX + 10f, cardY + 20f, titlePaint);
+                    // 多机或分拣模式：未选中单车，显示整体状态
+                    string groupTitle = mode == SimulationMode.Sorting ? "分拣机群整体状态监测" : "多机集群整体状态监测";
+                    canvas.DrawText(groupTitle, cardX + 10f, cardY + 20f, titlePaint);
                     if (isMinimized) return;
 
                     int robotCount = snapshot?.Robots?.Count ?? 0;
@@ -675,10 +676,11 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     }
                     robot ??= snapshot?.Robots?.FirstOrDefault();
 
-                    if (mode == SimulationMode.MultiRobot)
+                    if (mode == SimulationMode.MultiRobot || mode == SimulationMode.Sorting)
                     {
-                        canvas.DrawText($"机器人 #{robot?.Id ?? 0} 状态监测", cardX + 10f, cardY + 20f, titlePaint);
-                        canvas.DrawText("(点击空白返回整体)", cardX + 130f, cardY + 20f, tipPaint);
+                        string modeName = mode == SimulationMode.Sorting ? "分拣模式" : "多机模式";
+                        canvas.DrawText($"机器人 #{robot?.Id ?? 0} 状态监测 [{modeName}]", cardX + 10f, cardY + 20f, titlePaint);
+                        canvas.DrawText("(点击空白返回整体)", cardX + 180f, cardY + 20f, tipPaint);
                     }
                     else
                     {

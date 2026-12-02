@@ -3,6 +3,16 @@ using WarehouseGridSimulation.Core.Geometry;
 namespace WarehouseGridSimulation.Core.App
 {
     /// <summary>
+    /// 仿真运行模式。
+    /// </summary>
+    public enum SimulationMode
+    {
+        SingleRobot = 0,
+        MultiRobot = 1,
+        Sorting = 2
+    }
+
+    /// <summary>
     /// 表示供应用界面读取的仿真运行状态。
     /// </summary>
     public readonly record struct SimulationStatus(

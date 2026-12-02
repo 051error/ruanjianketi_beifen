@@ -36,7 +36,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public RobotManager RobotManager { get; } = new RobotManager();
         public NavigationService NavigationService { get; } = new NavigationService();
         public ManualControlService ManualControlService { get; } = new ManualControlService();
-        private float _lastDeadlockCheckTime = -1f;
+        private float _lastDeadlockCheckTime = 0f;
 
         private Thread _workerThread;
         private CancellationTokenSource _workerCts;
@@ -113,6 +113,25 @@ namespace WarehouseGridSimulation.Core.Engine
             lock (_stateLock)
             {
                 RobotManager.AddRobot(robot, ReservationManager, TrafficCoordinator);
+            }
+        }
+
+        public bool RemoveRobot(int robotId)
+        {
+            // 从仿真引擎注销并安全移除单个机器人。
+            // robotId: 待移除的机器人编号。
+            lock (_stateLock)
+            {
+                var robot = RobotManager.GetRobot(robotId);
+                if (robot == null) return false;
+
+                CancelNavigation(robotId);
+                ReservationManager.UnregisterRobot(robotId);
+                TrafficCoordinator.RemoveRobot(robotId);
+                RobotManager.RemoveRobot(robotId);
+                CollisionDetector.Reset();
+                PublishSnapshot();
+                return true;
             }
         }
 
@@ -301,7 +320,7 @@ namespace WarehouseGridSimulation.Core.Engine
                 CollisionDetector.Reset();
                 DeadlockManager.Reset();
                 LatestDeadlockReport = null;
-                _lastDeadlockCheckTime = -1f;
+                _lastDeadlockCheckTime = 0f;
                 TrafficCoordinator.Clear();
                 TaskManager.Clear();
                 RobotManager.Clear();
@@ -494,8 +513,9 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
             TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
 
-            // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解
-            if (Robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= 0.2f || _lastDeadlockCheckTime < 0f))
+            // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解 (后台线程环境自适应降频为 1.0 秒以释放算力，单步测试环境自适应 0.2 秒以灵敏响应)
+            float deadlockInterval = Config.DeadlockCheckIntervalSeconds ?? (Config.EnableBackgroundWorker ? 1.0f : 0.2f);
+            if (Robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= deadlockInterval || _lastDeadlockCheckTime <= 0f))
             {
                 _lastDeadlockCheckTime = SimulationTime;
                 LatestDeadlockReport = DeadlockManager.Diagnose(Robots, ReservationManager, Map, SimulationTime, id => GetMotionController(id));
@@ -566,6 +586,12 @@ namespace WarehouseGridSimulation.Core.Engine
                         if (robot.ConfirmedGrid == targetGrid)
                         {
                             controller.AdvanceConfirmedGrid(targetGrid);
+                        }
+
+                        // 转向脱离提前释放：小车在拐角点完成转向且停稳后，车体已退出身后网格，提前释放身后的 G_{i-1} 及其边锁以提升通道吞吐率
+                        if (controller.ConsumeTurnCompleted())
+                        {
+                            ReservationManager.ReleasePreviousGridOnTurnCompleted(robot.Id, robot.ConfirmedGrid);
                         }
                     }
 
