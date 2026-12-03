@@ -253,6 +253,13 @@ namespace WarehouseGridSimulation.Core.Robots
             MotionState = RobotMotionState.Stopped;
         }
 
+        public void SetLinearVelocityForTest(float velocity)
+        {
+            // 单元测试中模拟机器人当前线速度值。
+            // velocity: 设定的线速度数值。
+            LinearVelocity = velocity;
+        }
+
         public override string ToString()
         {
             // 输出格式化的机器人状态字符串。

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using WarehouseGridSimulation.Core.App;
@@ -19,6 +20,29 @@ namespace WarehouseGridSimulation.Tests
     [TestClass]
     public class WarehouseGridSimulationTests
     {
+        [TestMethod]
+        public void MapSaveToFile_RoundTripsStationsObstaclesAndRobots()
+        {
+            // 验证地图保存为 JSON 后再读回，站点、障碍物与初始机器人保持一致。
+            var (_, data) = MapLoader.CreateDefaultWarehouseMap();
+            string path = Path.Combine(Path.GetTempPath(), "map_roundtrip_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                MapLoader.SaveToFile(data, path);
+                var (_, reloaded) = MapLoader.LoadFromFile(path);
+
+                Assert.AreEqual(data.Stations.Count, reloaded.Stations.Count);
+                Assert.AreEqual(data.Obstacles.Count, reloaded.Obstacles.Count);
+                Assert.AreEqual(data.InitialRobots.Count, reloaded.InitialRobots.Count);
+                Assert.AreEqual(data.InitialRobots[0].X, reloaded.InitialRobots[0].X);
+                Assert.AreEqual(data.InitialRobots[0].Orientation, reloaded.InitialRobots[0].Orientation);
+            }
+            finally
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+
         [TestMethod]
         public void PoseInterpolation_UsesShortestAngleAndClampsEndpoints()
         {
@@ -2537,39 +2561,51 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不发生碰撞事故");
         }
 
-        // 场景 66：验证分拣模式下的多机器人增删管理、空闲网格查找与状态同步
+        // 场景 66：验证分拣模式下的多机器人增删管理、数量配置、空闲网格查找与状态同步
         [TestMethod]
         public void Scenario66_SortingModeRobotManagementAndStatusTracking()
         {
             var app = new SimulationApp();
             Assert.IsTrue(app.Robots.Count > 0, "初始化应存在默认机器人");
 
-            // 1. 测试查找空闲网格
+            // 1. 测试按选择的数量批量部署机群 (如选择 10 台)
+            int selectedCount = 10;
+            var spawns = new List<RobotSpawn>();
+            for (int i = 1; i <= selectedCount; i++)
+            {
+                spawns.Add(new RobotSpawn(i, new GridPoint(i % 10, i / 10), 0f));
+            }
+            app.DeployFleet(spawns);
+            Assert.AreEqual(selectedCount, app.Robots.Count, "选择数量后机群数量必须精准匹配所选数量");
+
+            // 2. 测试查找空闲网格
             bool foundFree = app.TryFindFreeGrid(out GridPoint freeGrid);
             Assert.IsTrue(foundFree, "必须能成功寻得地图中的空闲栅格");
             Assert.IsFalse(app.CurrentMap.IsObstacle(freeGrid), "空闲网格不能是障碍物");
             Assert.IsFalse(app.Robots.Any(r => r.GridPosition == freeGrid), "空闲网格不能已有机器人驻留");
 
-            // 2. 测试添加机器人
+            // 3. 测试添加机器人
             int? addedId = app.AddRobot(freeGrid, 0f);
             Assert.IsNotNull(addedId, "添加机器人应成功返回新生成的唯一 ID");
+            Assert.AreEqual(selectedCount + 1, app.Robots.Count, "添加后机群总数应增加 1");
             Assert.IsTrue(app.Robots.Any(r => r.Id == addedId.Value), "快照机群中必须包含新添加的机器人");
             Assert.IsTrue(app.Engine.ReservationManager.OccupiedGrids.ContainsKey(freeGrid), "新添加机器人的初始网格必须已登记在占用管理器中");
 
-            // 3. 测试删除刚添加的机器人
+            // 4. 测试删除刚添加的机器人
             bool removed = app.RemoveRobot(addedId.Value);
             Assert.IsTrue(removed, "删除机器人应成功返回 true");
+            Assert.AreEqual(selectedCount, app.Robots.Count, "删除后机群总数应恢复为原数量");
             Assert.IsFalse(app.Robots.Any(r => r.Id == addedId.Value), "快照机群中不应再包含已删除的机器人");
             Assert.IsFalse(app.Engine.ReservationManager.OccupiedGrids.ContainsKey(freeGrid), "已删除机器人的占用网格必须已被注销释放");
 
-            // 4. 测试分拣模式枚举值存在且独立
+            // 5. 测试分拣模式枚举值存在且独立
             var mode = SimulationMode.Sorting;
             Assert.AreEqual(2, (int)mode, "分拣模式的枚举值应为 2");
         }
 
-        // 场景 67：验证从多机或分拣模式切换至单机模式时机群被严格重置为单台机器人
+        // 场景 67：验证单机复位后机群恢复为地图定义的全部初始机器人（编号与位置一致）
         [TestMethod]
-        public void Scenario67_SwitchFromMultiOrSortingToSingleModeEnsuresSingleRobot()
+        public void Scenario67_ResetRestoresAllMapDefinedRobots()
         {
             var app = new SimulationApp();
 
@@ -2582,14 +2618,355 @@ namespace WarehouseGridSimulation.Tests
             app.DeployFleet(spawns);
             Assert.AreEqual(20, app.Robots.Count, "多机机群应成功部署 20 台机器人");
 
-            // 2. 模拟切换至单机模式触发单机复位
+            // 2. 触发复位
             bool resetOk = app.ResetPrimaryRobotToInitialPose(out GridPoint initialGrid);
-            Assert.IsTrue(resetOk, "单机复位应执行成功");
+            Assert.IsTrue(resetOk, "复位应执行成功");
 
-            // 3. 严格核验：地图上只存在 1 台机器人
-            Assert.AreEqual(1, app.Robots.Count, "切换到单机模式后机群中必须严格只保留 1 台首车机器人");
-            Assert.AreEqual(initialGrid, app.Robots[0].GridPosition, "保留的单台机器人必须位于地图定义的初始上货区栅格");
-            Assert.AreEqual(1, app.Engine.ReservationManager.OccupiedGrids.Count, "网格占用表中必须仅保留该唯一机器人的占用，多余机器人占用必须已被全部释放");
+            // 3. 核验：机群数量与地图定义一致，且每台机器人位于其定义的初始栅格
+            var defs = app.CurrentMapData.InitialRobots;
+            Assert.AreEqual(defs.Count, app.Robots.Count, "复位后机群数量必须等于地图定义的初始机器人数量");
+            foreach (var def in defs)
+            {
+                var robot = app.Robots.FirstOrDefault(r => r.Id == def.Id);
+                Assert.IsNotNull(robot, $"复位后必须存在编号为 {def.Id} 的机器人");
+                Assert.AreEqual(new GridPoint(def.X, def.Y), robot.GridPosition, $"机器人 {def.Id} 必须位于其初始栅格");
+            }
+            Assert.AreEqual(new GridPoint(defs[0].X, defs[0].Y), initialGrid, "返回的初始栅格应为首台机器人的初始位置");
+            Assert.AreEqual(defs.Count, app.Engine.ReservationManager.OccupiedGrids.Count, "网格占用表中的占用数必须与复位后的机器人数量一致");
+        }
+
+        // 场景 68：验证分拣模式停止分拣暂停运动(下发制动信号且保留路径与资源)及继续分拣按原规划路径继续行进
+        [TestMethod]
+        public void Scenario68_SortingModeStopAndResumePreservesPathAndContinues()
+        {
+            var map = new GridMap(20, 20, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig { FixedDeltaTime = 0.1f, EnableBackgroundWorker = false });
+            var robot = new SimulatedRobot(1, new GridPoint(2, 5), 0f, 0.55f);
+            engine.AddRobot(robot);
+
+            var path = new List<GridPoint>
+            {
+                new GridPoint(2, 5),
+                new GridPoint(3, 5),
+                new GridPoint(4, 5),
+                new GridPoint(5, 5),
+                new GridPoint(6, 5)
+            };
+            engine.LoadRobotPathWithCentering(1, path, 4);
+            engine.Start();
+
+            // 推进几步，让机器人进入全速行进
+            for (int i = 0; i < 5; i++)
+            {
+                engine.StepSingleTick();
+            }
+            Assert.IsTrue(robot.LinearVelocity > 0.5f, "机器人应在正常巡航行进中");
+            Assert.IsTrue(robot.Controller.HasPath && !robot.Controller.IsPathCompleted);
+
+            // 1. 模拟按下“停止分拣”
+            engine.PauseNavigation();
+            Assert.IsTrue(engine.IsNavigationPaused, "导航状态应标记为暂停");
+            Assert.IsTrue(robot.Controller.HasPath, "暂停时绝不清除规划路径资源");
+
+            // 推进若干步让小车以最大减速度滑行停稳
+            for (int i = 0; i < 20; i++)
+            {
+                engine.StepSingleTick();
+            }
+            Assert.AreEqual(0f, robot.LinearVelocity, 1e-3f, "下发制动信号后小车必须以最大减速度减速停稳");
+            Assert.IsTrue(robot.Controller.HasPath, "停稳后原规划路径仍然完好保留");
+            Assert.IsFalse(robot.Controller.IsPathCompleted, "任务尚未标记完成");
+            var pausedPosition = robot.Position;
+
+            // 2. 模拟再次按下“继续分拣”
+            engine.ResumeNavigation();
+            Assert.IsFalse(engine.IsNavigationPaused, "导航状态应恢复正常");
+
+            // 推进步进，验证机器人按原规划路线继续前进并最终到达终点 (6, 5)
+            for (int i = 0; i < 60; i++)
+            {
+                engine.StepSingleTick();
+                if (robot.Controller.IsPathCompleted) break;
+            }
+
+            Assert.IsTrue(robot.Controller.IsPathCompleted, "小车必须按之前规划的路径继续执行并顺利到达终点");
+            Assert.AreEqual(new GridPoint(6, 5), robot.ConfirmedGrid, "最终到站栅格应精准为原规划终点 (6, 5)");
+        }
+
+        // 场景 69：验证分拣任务入池后初始为待分配状态，且快照反映正确的站点与货物信息
+        [TestMethod]
+        public void Scenario69_SortingTaskEnqueueCreatesPendingSnapshot()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+
+            var snapshot = manager.Enqueue(pick, drop, CargoType.Fragile, "SKU-A-01", 2, 5.0);
+
+            Assert.AreEqual(SortingTaskStatus.Pending, snapshot.Status, "新入池任务必须处于待分配状态");
+            Assert.IsNull(snapshot.AssignedRobotId, "未分配前不应有承载机器人");
+            Assert.AreEqual(new GridPoint(3, 2), snapshot.DropPosition, "快照应携带卸货点栅格坐标");
+            Assert.AreEqual(CargoType.Fragile, snapshot.Cargo);
+            Assert.AreEqual(1, manager.GetSnapshots().Count);
+        }
+
+        // 场景 70：验证分配按优先级降序、同优先级按创建顺序，且机器人已有活动任务时不重复分配
+        [TestMethod]
+        public void Scenario70_SortingTaskAssignRespectsPriorityAndSingleActiveTask()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var low = manager.Enqueue(pick, drop, CargoType.StandardBox, "LOW", 1, 0.0);
+            var highFirst = manager.Enqueue(pick, drop, CargoType.ColdChain, "HIGH-1", 5, 1.0);
+            var highSecond = manager.Enqueue(pick, drop, CargoType.ColdChain, "HIGH-2", 5, 2.0);
+
+            var firstAssigned = manager.TryAssignNext(robotId: 1, now: 3.0);
+            Assert.AreEqual(highFirst.TaskId, firstAssigned.TaskId, "高优先级任务应优先分配，同级按创建顺序");
+            Assert.AreEqual(1, firstAssigned.AssignedRobotId);
+            Assert.AreEqual(SortingTaskStatus.MovingToWait, firstAssigned.Status);
+            Assert.IsNull(manager.TryAssignNext(robotId: 1, now: 3.5), "机器人已有活动任务时不应再次分配");
+
+            var secondAssigned = manager.TryAssignNext(robotId: 2, now: 4.0);
+            Assert.AreEqual(highSecond.TaskId, secondAssigned.TaskId);
+            var thirdAssigned = manager.TryAssignNext(robotId: 3, now: 4.0);
+            Assert.AreEqual(low.TaskId, thirdAssigned.TaskId, "低优先级任务在高优先级分配完后才被分配");
+            Assert.IsNull(manager.TryAssignNext(robotId: 4, now: 4.0), "池中无待分配任务时应返回 null");
+        }
+
+        // 场景 71：验证任务状态机只允许按规范顺序推进，非法跳转被拒绝，失败须通过 Fail 记录原因
+        [TestMethod]
+        public void Scenario71_SortingTaskStateMachineRejectsIllegalTransitions()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var task = manager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-B-02", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 0.5);
+
+            Assert.Throws<InvalidOperationException>(() => manager.Advance(task.TaskId, SortingTaskStatus.Unloading, 1.0), "不得跳过上货环节直接卸货");
+            Assert.Throws<InvalidOperationException>(() => manager.Advance(task.TaskId, SortingTaskStatus.Failed, 1.0), "失败状态必须经由 Fail 记录原因");
+
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 1.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.Loading, 2.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToDrop, 3.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.Unloading, 4.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.Completed, 5.0);
+
+            var completed = manager.GetSnapshots().Single(s => s.TaskId == task.TaskId);
+            Assert.AreEqual(SortingTaskStatus.Completed, completed.Status);
+            Assert.AreEqual(5.0, completed.CompletedTime);
+            Assert.Throws<InvalidOperationException>(() => manager.Fail(task.TaskId, "晚到的失败", 6.0), "终态任务不允许再标记失败");
+        }
+
+        // 场景 72：验证取消仅对未分配的待处理任务生效，已分配任务不可被取消
+        [TestMethod]
+        public void Scenario72_SortingTaskCancelOnlyAllowedBeforeAssignment()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var first = manager.Enqueue(pick, drop, CargoType.SmallParcel, "SKU-C-03", 1, 0.0);
+            var second = manager.Enqueue(pick, drop, CargoType.SmallParcel, "SKU-C-04", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 1.0);
+
+            Assert.IsFalse(manager.Cancel(first.TaskId), "已分配的任务不可被取消");
+            Assert.IsTrue(manager.Cancel(second.TaskId), "未分配的待处理任务应可被取消");
+            var remaining = manager.GetSnapshots();
+            Assert.AreEqual(1, remaining.Count, "取消后池中应仅剩一个任务");
+            Assert.AreEqual(SortingTaskStatus.MovingToWait, remaining[0].Status);
+        }
+
+        // 场景 73：验证标记失败会记录原因与终结时间，且失败任务不再计入可分配任务
+        [TestMethod]
+        public void Scenario73_SortingTaskFailureRecordsReasonAndIsNotReassigned()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var task = manager.Enqueue(pick, drop, CargoType.HeavyDuty, "SKU-D-05", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 1.0);
+
+            manager.Fail(task.TaskId, "上货点不可达", 2.0);
+
+            var failed = manager.GetSnapshots().Single();
+            Assert.AreEqual(SortingTaskStatus.Failed, failed.Status);
+            Assert.AreEqual("上货点不可达", failed.FailureReason);
+            Assert.AreEqual(2.0, failed.CompletedTime);
+            Assert.IsNull(manager.TryAssignNext(robotId: 2, now: 3.0), "失败任务不应被重新分配");
+        }
+
+        // 场景 74：验证 maps 目录下的真实仓储物流地图文件成功加载且包含完整站点与机器人
+        [TestMethod]
+        public void Scenario74_MapsDirectoryWarehouseLogisticsMapLoadsAndValidates()
+        {
+            // 验证移动到 Skiasharp/maps 目录下的真实地图数据文件可以正确被读取并完整配置。
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            var dir = new DirectoryInfo(baseDir);
+            string mapsDir = null;
+            for (int i = 0; i < 10 && dir != null; i++)
+            {
+                string candidate = Path.Combine(dir.FullName, "ws", "Skiasharp", "maps");
+                if (Directory.Exists(candidate)) { mapsDir = candidate; break; }
+                string cand2 = Path.Combine(dir.FullName, "Skiasharp", "maps");
+                if (Directory.Exists(cand2)) { mapsDir = cand2; break; }
+                dir = dir.Parent;
+            }
+
+            Assert.IsNotNull(mapsDir, "必须能定位到 Skiasharp/maps 目录");
+
+            string warehouseMapPath = Path.Combine(mapsDir, "warehouse_logistics_map.json");
+            Assert.IsTrue(File.Exists(warehouseMapPath), "新生成的 warehouse_logistics_map.json 文件必须存在");
+
+            var (map, data) = MapLoader.LoadFromFile(warehouseMapPath);
+            Assert.AreEqual(30, data.Width);
+            Assert.AreEqual(30, data.Height);
+            Assert.AreEqual(90, data.Obstacles.Count, "应具有 90 个货架障碍物");
+            Assert.AreEqual(73, data.Stations.Count, "应具有 73 个站点");
+            Assert.AreEqual(1, data.InitialRobots.Count, "初始配置包含 1 台机器人");
+            Assert.AreEqual(15, data.InitialRobots[0].X);
+            Assert.AreEqual(25, data.InitialRobots[0].Y);
+            Assert.AreEqual("Up", data.InitialRobots[0].Orientation);
+        }
+
+        // 场景 75：验证工位独占锁 StationOccupancyLockManager 单车互斥性与释放逻辑
+        [TestMethod]
+        public void Scenario75_StationOccupancyLockManagerEnforcesSingleRobotMutualExclusion()
+        {
+            var lockManager = new StationOccupancyLockManager();
+            int pickStationId = 1;
+            int robot1 = 101;
+            int robot2 = 102;
+
+            Assert.IsFalse(lockManager.IsStationLocked(pickStationId), "初始状态下工位未被锁定");
+            Assert.IsTrue(lockManager.TryAcquireLock(pickStationId, robot1), "第一台小车应成功获取工位独占锁");
+            Assert.IsTrue(lockManager.IsStationLocked(pickStationId), "工位已处于锁定状态");
+            Assert.AreEqual(robot1, lockManager.GetHoldingRobotId(pickStationId), "工位持有者应为机器人 1");
+
+            // 同一台车重复获取应返回 true
+            Assert.IsTrue(lockManager.TryAcquireLock(pickStationId, robot1), "同一机器人重复申请已持有的锁应返回成功");
+
+            // 第二台车尝试获取被占用的工位应失败
+            Assert.IsFalse(lockManager.TryAcquireLock(pickStationId, robot2), "其他机器人无法获取已被占用的工位");
+
+            // 非持有者尝试释放应失败且不影响持有状态
+            Assert.IsFalse(lockManager.ReleaseLock(pickStationId, robot2), "非持有者无法释放他人的工位锁");
+            Assert.AreEqual(robot1, lockManager.GetHoldingRobotId(pickStationId));
+
+            // 持有者释放工位锁
+            Assert.IsTrue(lockManager.ReleaseLock(pickStationId, robot1), "持有者成功释放工位锁");
+            Assert.IsFalse(lockManager.IsStationLocked(pickStationId), "释放后工位恢复空闲");
+
+            // 第二台车现在可以成功获取
+            Assert.IsTrue(lockManager.TryAcquireLock(pickStationId, robot2), "原持有者释放后第二台车成功获取锁");
+            Assert.AreEqual(robot2, lockManager.GetHoldingRobotId(pickStationId));
+        }
+
+        // 场景 76：验证上货作业未停稳不计时，停稳后累计达到 2.0 秒才完成装货并流转
+        [TestMethod]
+        public void Scenario76_SortingTaskLoadingDwellRequiresStationaryAndExactTwoSeconds()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var task = manager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-LOAD-2S", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 0.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 0.5);
+            manager.Advance(task.TaskId, SortingTaskStatus.Loading, 1.0);
+
+            // 小车到达 (15,27)，但线速度不为 0（处于滑行状态）
+            var movingRobot = new SimulatedRobot(1, new GridPoint(15, 27), 0f, 0.55f);
+            movingRobot.SetLinearVelocityForTest(0.3f);
+            manager.TickStationDwell(0.5f, movingRobot, 1.5);
+            var snapshot1 = manager.GetSnapshots().Single(s => s.TaskId == task.TaskId);
+            Assert.AreEqual(0f, snapshot1.CurrentStationTimer, "未停稳前不得累计停留时间");
+            Assert.IsFalse(movingRobot.HasCargo, "未完成停留装货不能载货");
+
+            // 小车停稳（线速度降为 0）
+            var stationaryRobot = new SimulatedRobot(1, new GridPoint(15, 27), 0f, 0.55f);
+            stationaryRobot.SetLinearVelocityForTest(0.0f);
+
+            // 步进 1.9 秒（尚未达到 2.0 秒）
+            manager.TickStationDwell(1.9f, stationaryRobot, 3.4);
+            var snapshot2 = manager.GetSnapshots().Single(s => s.TaskId == task.TaskId);
+            Assert.AreEqual(SortingTaskStatus.Loading, snapshot2.Status, "停留 1.9 秒时必须依然处于 Loading 状态");
+            Assert.AreEqual(1.9f, snapshot2.CurrentStationTimer, 1e-4f);
+            Assert.IsFalse(stationaryRobot.HasCargo, "尚未达到 2.0 秒不得装货");
+
+            // 再步进 0.1 秒（累计满 2.0 秒）
+            manager.TickStationDwell(0.1f, stationaryRobot, 3.5);
+            var snapshot3 = manager.GetSnapshots().Single(s => s.TaskId == task.TaskId);
+            Assert.AreEqual(SortingTaskStatus.MovingToDrop, snapshot3.Status, "累计满 2.0 秒必须流转至 MovingToDrop");
+            Assert.IsTrue(stationaryRobot.HasCargo, "装货满 2.0 秒必须置位 HasCargo = true");
+            Assert.AreEqual(0f, snapshot3.CurrentStationTimer, "完成作业后工位计时器应归零");
+        }
+
+        // 场景 77：验证装货满 2 秒后工位锁保持锁定，小车离开工位后才正式释放工位锁
+        [TestMethod]
+        public void Scenario77_SortingTaskPickStationLockRetainedUntilRobotDeparts()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var task = manager.Enqueue(pick, drop, CargoType.Fragile, "SKU-DEPART-TEST", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 0.0);
+            manager.LockManager.TryAcquireLock(pick.Id, robotId: 1);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 0.5);
+            manager.Advance(task.TaskId, SortingTaskStatus.Loading, 1.0);
+
+            var robot = new SimulatedRobot(1, new GridPoint(15, 27), 0f, 0.55f);
+            // 推进 2.0 秒完成装货
+            manager.TickStationDwell(2.0f, robot, 3.0);
+            Assert.AreEqual(SortingTaskStatus.MovingToDrop, manager.GetSnapshots().Single().Status);
+
+            // 小车仍在 (15, 27) 栅格上
+            manager.CheckStationExitAndReleaseLock(robot);
+            Assert.IsTrue(manager.LockManager.IsStationLocked(pick.Id), "小车尚未驶离上货区时，工位独占锁严禁提前释放");
+            Assert.AreEqual(1, manager.LockManager.GetHoldingRobotId(pick.Id));
+
+            // 模拟小车驶出上货区，确认栅格推进至 (15, 26)
+            var departedRobot = new SimulatedRobot(1, new GridPoint(15, 26), 0f, 0.55f);
+            manager.CheckStationExitAndReleaseLock(departedRobot);
+            Assert.IsFalse(manager.LockManager.IsStationLocked(pick.Id), "小车确认脱离原上货栅格后必须正式释放工位独占锁");
+        }
+
+        // 场景 78：验证卸货停留满 2.0 秒后 HasCargo = false，离站脱离后释放卸货工位锁
+        [TestMethod]
+        public void Scenario78_SortingTaskUnloadingDwellTwoSecondsAndReleaseOnExit()
+        {
+            var manager = new SortingTaskManager();
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货-1", StationType.Drop, new GridPoint(3, 2));
+            var task = manager.Enqueue(pick, drop, CargoType.ColdChain, "SKU-UNLOAD-2S", 1, 0.0);
+            manager.TryAssignNext(robotId: 1, now: 0.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 0.5);
+            manager.Advance(task.TaskId, SortingTaskStatus.Loading, 1.0);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToDrop, 1.5);
+            manager.Advance(task.TaskId, SortingTaskStatus.Unloading, 2.0);
+
+            // 独占锁定卸货工位
+            manager.LockManager.TryAcquireLock(drop.Id, robotId: 1);
+
+            var robot = new SimulatedRobot(1, new GridPoint(3, 2), 0f, 0.55f);
+            robot.HasCargo = true;
+
+            // 停稳推进 2.0 秒
+            manager.TickStationDwell(2.0f, robot, 4.0);
+
+            var snapshot = manager.GetSnapshots().Single();
+            Assert.AreEqual(SortingTaskStatus.Completed, snapshot.Status, "卸货满 2.0 秒任务终结为 Completed");
+            Assert.IsFalse(robot.HasCargo, "卸货完成后小车变为空载 HasCargo = false");
+            Assert.AreEqual(4.0, snapshot.CompletedTime);
+
+            // 小车仍在 (3, 2)
+            manager.CheckStationExitAndReleaseLock(robot);
+            Assert.IsTrue(manager.LockManager.IsStationLocked(drop.Id), "小车未驶离前卸货工位锁保持独占");
+
+            // 小车驶出 (3, 2) 到达 (3, 3)
+            var exitedRobot = new SimulatedRobot(1, new GridPoint(3, 3), 0f, 0.55f);
+            manager.CheckStationExitAndReleaseLock(exitedRobot);
+            Assert.IsFalse(manager.LockManager.IsStationLocked(drop.Id), "小车驶离卸货工位后工位锁成功释放");
         }
     }
 }
+

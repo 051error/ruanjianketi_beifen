@@ -1,0 +1,43 @@
+using System.Collections.Generic;
+using WarehouseGridSimulation.Core.Map;
+using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Traffic;
+
+namespace WarehouseGridSimulation.Core.Tasks
+{
+    /// <summary>
+    /// 分拣任务池抽象，便于后续替换不同的分配策略。
+    /// </summary>
+    public interface ISortingTaskManager
+    {
+        StationOccupancyLockManager LockManager { get; }
+
+        IReadOnlyList<SortingTaskSnapshot> GetSnapshots();
+
+        SortingTaskSnapshot Enqueue(Station pickStation, Station dropStation, CargoType cargo, string cargoCode, int priority, double now);
+
+        /// <summary>
+        /// 将优先级最高（同级按创建顺序）的待分配任务分给机器人；无可分配任务或机器人已有活动任务时返回 null。
+        /// </summary>
+        SortingTaskSnapshot TryAssignNext(int robotId, double now);
+
+        void Advance(int taskId, SortingTaskStatus next, double now);
+
+        void Fail(int taskId, string reason, double now);
+
+        /// <summary>
+        /// 仅允许取消尚未分配的待处理任务。
+        /// </summary>
+        bool Cancel(int taskId);
+
+        /// <summary>
+        /// 推进机器人在工位上的停稳与倒计时作业（上货/卸货滿2.0秒）。
+        /// </summary>
+        void TickStationDwell(float dt, SimulatedRobot robot, double now);
+
+        /// <summary>
+        /// 检测小车是否已脱离原上货或卸货工位栅格，并在确认离开后安全释放工位锁。
+        /// </summary>
+        void CheckStationExitAndReleaseLock(SimulatedRobot robot);
+    }
+}

@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using WarehouseGridSimulation.Core.Map;
+using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Traffic;
+
+namespace WarehouseGridSimulation.Core.Tasks
+{
+    /// <summary>
+    /// 分拣任务池实现。待分配、执行中与已结束任务统一存放，并通过状态区分；
+    /// 对外仅暴露快照，UI 线程读取时与引擎线程写入通过锁互斥。
+    /// </summary>
+    public class SortingTaskManager : ISortingTaskManager
+    {
+        private static readonly Dictionary<SortingTaskStatus, SortingTaskStatus[]> AllowedTransitions = new Dictionary<SortingTaskStatus, SortingTaskStatus[]>
+        {
+            [SortingTaskStatus.MovingToWait] = new[] { SortingTaskStatus.MovingToPick },
+            [SortingTaskStatus.MovingToPick] = new[] { SortingTaskStatus.Loading },
+            [SortingTaskStatus.Loading] = new[] { SortingTaskStatus.MovingToDrop },
+            [SortingTaskStatus.MovingToDrop] = new[] { SortingTaskStatus.Unloading },
+            [SortingTaskStatus.Unloading] = new[] { SortingTaskStatus.Completed },
+        };
+
+        private readonly object _sync = new object();
+        private readonly Dictionary<int, SortingTask> _tasks = new Dictionary<int, SortingTask>();
+        private readonly StationOccupancyLockManager _lockManager = new StationOccupancyLockManager();
+        private int _nextTaskId = 1;
+
+        public StationOccupancyLockManager LockManager => _lockManager;
+
+        public IReadOnlyList<SortingTaskSnapshot> GetSnapshots()
+        {
+            // 获取任务池当前所有任务的只读不可变快照。
+            lock (_sync)
+            {
+                return _tasks.Values
+                    .OrderBy(t => t.TaskId)
+                    .Select(t => new SortingTaskSnapshot(t))
+                    .ToList();
+            }
+        }
+
+        public SortingTaskSnapshot Enqueue(Station pickStation, Station dropStation, CargoType cargo, string cargoCode, int priority, double now)
+        {
+            // 向任务池新增一条待分配分拣任务。
+            // pickStation: 上货站点实体; dropStation: 卸货站点实体; cargo: 货物种类; cargoCode: SKU条码; priority: 任务优先级; now: 当前仿真时间戳。
+            if (pickStation == null) throw new ArgumentNullException(nameof(pickStation));
+            if (dropStation == null) throw new ArgumentNullException(nameof(dropStation));
+
+            lock (_sync)
+            {
+                var task = new SortingTask(_nextTaskId++, pickStation, dropStation, cargo, cargoCode, priority, now);
+                _tasks[task.TaskId] = task;
+                return new SortingTaskSnapshot(task);
+            }
+        }
+
+        public SortingTaskSnapshot TryAssignNext(int robotId, double now)
+        {
+            // 为空闲机器人分配优先级最高的待处理任务。
+            // robotId: 机器人编号。
+            lock (_sync)
+            {
+                if (_tasks.Values.Any(t => t.AssignedRobotId == robotId && IsActive(t.Status)))
+                {
+                    return null;
+                }
+
+                var next = _tasks.Values
+                    .Where(t => t.Status == SortingTaskStatus.Pending)
+                    .OrderByDescending(t => t.Priority)
+                    .ThenBy(t => t.TaskId)
+                    .FirstOrDefault();
+                if (next == null) return null;
+
+                next.AssignedRobotId = robotId;
+                next.AssignedTime = now;
+                next.Status = SortingTaskStatus.MovingToWait;
+                return new SortingTaskSnapshot(next);
+            }
+        }
+
+        public void Advance(int taskId, SortingTaskStatus next, double now)
+        {
+            // 推进任务至下一个合法状态并记录关键时间戳。
+            // taskId: 任务编号; next: 目标后继状态。
+            lock (_sync)
+            {
+                var task = _tasks[taskId];
+                if (!AllowedTransitions.TryGetValue(task.Status, out var allowed) || !allowed.Contains(next))
+                {
+                    throw new InvalidOperationException($"分拣任务 #{taskId} 不允许从 {task.Status} 切换到 {next}");
+                }
+
+                task.Status = next;
+                if (next == SortingTaskStatus.Completed)
+                {
+                    task.CompletedTime = now;
+                }
+            }
+        }
+
+        public void Fail(int taskId, string reason, double now)
+        {
+            // 将指定任务标记为失败终态并记录失败原因。
+            // reason: 失败原因说明。
+            lock (_sync)
+            {
+                var task = _tasks[taskId];
+                if (task.Status == SortingTaskStatus.Completed || task.Status == SortingTaskStatus.Failed)
+                {
+                    throw new InvalidOperationException($"分拣任务 #{taskId} 已处于终态 {task.Status}，无法标记失败");
+                }
+
+                task.Status = SortingTaskStatus.Failed;
+                task.FailureReason = reason;
+                task.CompletedTime = now;
+            }
+        }
+
+        public bool Cancel(int taskId)
+        {
+            // 取消指定的未分配待处理任务。
+            lock (_sync)
+            {
+                if (!_tasks.TryGetValue(taskId, out var task) || task.Status != SortingTaskStatus.Pending)
+                {
+                    return false;
+                }
+
+                _tasks.Remove(taskId);
+                return true;
+            }
+        }
+
+        public void TickStationDwell(float dt, SimulatedRobot robot, double now)
+        {
+            // 推进机器人在工位上的停稳与倒计时作业（上货/卸货滿2.0秒）。
+            // dt: 仿真物理时间步进秒数; robot: 当前执行任务的机器人实体。
+            if (robot == null) return;
+
+            lock (_sync)
+            {
+                var task = _tasks.Values.FirstOrDefault(t => t.AssignedRobotId == robot.Id && IsActive(t.Status));
+                if (task == null) return;
+
+                if (task.Status == SortingTaskStatus.Loading)
+                {
+                    if (robot.ConfirmedGrid == task.PickStation.Position &&
+                        robot.LinearVelocity <= 0.01f &&
+                        Math.Abs(robot.AngularVelocity) <= 0.05f)
+                    {
+                        task.CurrentStationTimer += dt;
+                        if (task.CurrentStationTimer >= task.LoadingDurationRequired)
+                        {
+                            robot.HasCargo = true;
+                            task.CurrentStationTimer = 0f;
+                            task.Status = SortingTaskStatus.MovingToDrop;
+                        }
+                    }
+                }
+                else if (task.Status == SortingTaskStatus.Unloading)
+                {
+                    if (robot.ConfirmedGrid == task.DropStation.Position &&
+                        robot.LinearVelocity <= 0.01f &&
+                        Math.Abs(robot.AngularVelocity) <= 0.05f)
+                    {
+                        task.CurrentStationTimer += dt;
+                        if (task.CurrentStationTimer >= task.UnloadingDurationRequired)
+                        {
+                            robot.HasCargo = false;
+                            task.CurrentStationTimer = 0f;
+                            task.Status = SortingTaskStatus.Completed;
+                            task.CompletedTime = now;
+                        }
+                    }
+                }
+            }
+        }
+
+        public void CheckStationExitAndReleaseLock(SimulatedRobot robot)
+        {
+            // 检测小车是否已确认离开原上货或卸货工位栅格并在脱离后释放工位独占锁。
+            if (robot == null) return;
+
+            lock (_sync)
+            {
+                var tasks = _tasks.Values.Where(t => t.AssignedRobotId == robot.Id).ToList();
+                foreach (var task in tasks)
+                {
+                    if (task.Status == SortingTaskStatus.MovingToDrop || task.Status == SortingTaskStatus.Completed)
+                    {
+                        if (robot.ConfirmedGrid != task.PickStation.Position)
+                        {
+                            _lockManager.ReleaseLock(task.PickStation.Id, robot.Id);
+                        }
+                    }
+
+                    if (task.Status == SortingTaskStatus.Completed)
+                    {
+                        if (robot.ConfirmedGrid != task.DropStation.Position)
+                        {
+                            _lockManager.ReleaseLock(task.DropStation.Id, robot.Id);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool IsActive(SortingTaskStatus status) =>
+            status != SortingTaskStatus.Pending && status != SortingTaskStatus.Completed && status != SortingTaskStatus.Failed;
+    }
+}
