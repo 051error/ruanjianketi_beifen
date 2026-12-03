@@ -49,6 +49,7 @@ namespace WarehouseGridSimulation.Core.Engine
         private readonly ConcurrentQueue<Action> _commandQueue = new ConcurrentQueue<Action>();
         private readonly List<string> _eventLogs = new List<string>();
         private readonly List<CollisionEvent> _recentCollisions = new List<CollisionEvent>();
+        private readonly SimulationFileLogger _fileLogger = new SimulationFileLogger();
 
         private readonly object _stateLock = new object();
 
@@ -558,7 +559,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 4：处理交通预约授权
             if (!IsNavigationPaused)
             {
-                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt);
+                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt, SimulationTime, Log);
 
                 // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
                 TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
@@ -742,6 +743,7 @@ namespace WarehouseGridSimulation.Core.Engine
         {
             string entry = $"[{SimulationTime:F1}s] {message}";
             _eventLogs.Add(entry);
+            _fileLogger.Append(entry);
             LogEmitted?.Invoke(entry);
         }
     }

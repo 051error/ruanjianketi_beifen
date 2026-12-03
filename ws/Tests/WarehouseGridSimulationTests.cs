@@ -21,9 +21,29 @@ namespace WarehouseGridSimulation.Tests
     public class WarehouseGridSimulationTests
     {
         [TestMethod]
+        public void SimulationFileLogger_AppendsTimestampedEntries()
+        {
+            // Verifies the local simulation logger appends an engine entry with a wall-clock timestamp.
+            string directory = Path.Combine(Path.GetTempPath(), "simulation_log_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var logger = new SimulationFileLogger(directory);
+                logger.Append("[1.0s] test-event");
+
+                Assert.IsTrue(File.Exists(logger.LogFilePath));
+                string text = File.ReadAllText(logger.LogFilePath);
+                StringAssert.Contains(text, "[1.0s] test-event");
+            }
+            finally
+            {
+                if (Directory.Exists(directory)) Directory.Delete(directory, true);
+            }
+        }
+
+        [TestMethod]
         public void MapSaveToFile_RoundTripsStationsObstaclesAndRobots()
         {
-            // 验证地图保存为 JSON 后再读回，站点、障碍物与初始机器人保持一致。
+            // Verifies saved maps preserve stations, obstacles, and robots after loading.
             var (_, data) = MapLoader.CreateDefaultWarehouseMap();
             string path = Path.Combine(Path.GetTempPath(), "map_roundtrip_" + Guid.NewGuid().ToString("N") + ".json");
             try
@@ -2205,6 +2225,9 @@ namespace WarehouseGridSimulation.Tests
             var snap1 = engine.LatestSnapshot.Robots.FirstOrDefault(r => r.Id == 1);
             Assert.IsNotNull(snap1);
             Assert.AreEqual(2, snap1.BlockingRobotId, "小车 1 等待被小车 2 占用的栅格时，BlockingRobotId 必须为 2");
+            Assert.AreEqual(0, snap1.AuthorizedIndex, "阻塞时授权边界必须保持在路径起点");
+            Assert.IsTrue(snap1.AuthorizationFailureReason.Contains("实际占用"), "快照必须记录目标栅格的实际占用拒绝原因");
+            Assert.IsTrue(engine.LatestSnapshot.LogEvents.Any(l => l.Contains("交通授权受阻") && l.Contains("机器人 #1")), "事件日志必须记录首次交通授权受阻信息");
         }
 
         // 场景 60：大规模 LMAPF 无尽模式持续协同巡航后台压力测试 (50台 AGV / 3000步长 / 碰撞次数与效能评估报告)
@@ -3772,11 +3795,35 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(SortingTaskStatus.MovingToDrop, manager.GetSnapshots().Single().Status);
         }
 
-        // 场景 98：验证 WarehouseMap0 出站小车获全额授权且一气呵成直达上货口停稳装货，全程绝不向后掉头撞车
+        // 场景 98：验证等待区后车在前车仍占用前方格时不会越过交通预约直接补位。
         [TestMethod]
-        public void Scenario98_OutboundRobotGetsFullAuthorizationAndSmoothlyReachesPickWithoutTurningAround()
+        public void Scenario98_WaitingZoneFollowerWaitsForOccupiedTargetAuthorization()
         {
-            // 验证队首车出站直达上货口全额授权与航向锁定。
+            // 验证等待区后车的补位路径必须经过交通协调器的占用校验。
+            var map = new GridMap(10, 10, 0.55f);
+            var engine = new SimulationEngine(map);
+            var followerRobot = new SimulatedRobot(1, new GridPoint(4, 5), 0f, map.CellSizeMeters);
+            var leadingRobot = new SimulatedRobot(2, new GridPoint(5, 5), 0f, map.CellSizeMeters);
+            engine.AddRobot(followerRobot);
+            engine.AddRobot(leadingRobot);
+
+            bool loaded = engine.LoadRobotPathWithCentering(
+                followerRobot.Id,
+                new List<GridPoint> { new GridPoint(4, 5), new GridPoint(5, 5) },
+                initialAuthorizedIndex: 0);
+
+            Assert.IsTrue(loaded);
+            engine.StepSingleTick();
+
+            Assert.AreEqual(0, followerRobot.Controller.AuthorizedIndex, "前车仍占用目标格时，等待区后车不得获得补位授权");
+            Assert.AreEqual(new GridPoint(4, 5), followerRobot.ConfirmedGrid, "未获补位授权的等待区后车必须停留在当前格");
+        }
+
+        // 场景 99：验证单机出站路径初始仅授权起点，并由交通协调器授权至上货口。
+        [TestMethod]
+        public void Scenario99_OutboundRobotUsesTrafficCoordinatorAuthorizationAndSmoothlyReachesPick()
+        {
+            // 验证队首车通过交通协调器获得出站授权，并保持平滑航向。
             var map = new GridMap(30, 30, 0.55f);
             var pick = new Station(1, "上货口", StationType.Pick, new GridPoint(15, 25));
             var wait = new Station(2, "等待位", StationType.Waiting, new GridPoint(14, 25));
@@ -3804,13 +3851,18 @@ namespace WarehouseGridSimulation.Tests
             var robot = engine.GetRobot(1);
             Assert.IsNotNull(robot);
 
-            // 1. 全额授权加载固定出站路径
-            bool loaded = engine.LoadRobotPathWithCentering(robot.Id, fixedPath, fixedPath.Count - 1);
+            // 1. 装载固定出站路径时仅授权当前位置。
+            bool loaded = engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0);
             Assert.IsTrue(loaded);
-            Assert.AreEqual(1, robot.Controller.AuthorizedIndex, "出站路径必须获得直达工位的全额授权");
+            Assert.AreEqual(0, robot.Controller.AuthorizedIndex, "路径装载时不能绕过预约直接授权至工位");
             Assert.AreEqual(1, robot.Controller.CurrentTargetIndex, "由于已在中心，目标索引直接为 1 (前往 15, 25)");
 
-            // 2. 推进物理运动直到到达上货口 (15, 25)
+            // 2. 单机 Tick 由交通协调器逐格申请授权。
+            engine.StepSingleTick();
+            Assert.AreEqual(1, robot.Controller.AuthorizedIndex, "单机出站路径应在交通协调器申请预约后获得授权");
+            Assert.AreEqual(robot.Id, engine.ReservationManager.ReservedGrids[new GridPoint(15, 25)], "上货口栅格必须已被出站机器人预约");
+
+            // 3. 推进物理运动直到到达上货口 (15, 25)
             for (int i = 0; i < 100; i++)
             {
                 var cmd = robot.Controller.ComputeNextCommand(robot, 0.55f, 0.02f);

@@ -25,11 +25,13 @@ namespace WarehouseGridSimulation.Core.Engine
         public bool HasCollided { get; init; }
         public IReadOnlyList<GridPoint> CurrentPath { get; init; }
         public int CurrentTargetIndex { get; init; }
+        public int AuthorizedIndex { get; init; }
         public GridPoint? TargetGrid { get; init; }
         public bool IsAwaitingAuthorization { get; init; }
         public float WaitTimeSeconds { get; init; }
         public float BatteryPercentage { get; init; } = 100f;
         public int? BlockingRobotId { get; init; }
+        public string AuthorizationFailureReason { get; init; }
     }
 
     public class TaskSnapshot

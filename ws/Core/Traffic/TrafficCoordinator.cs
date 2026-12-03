@@ -19,6 +19,23 @@ namespace WarehouseGridSimulation.Core.Traffic
         private readonly Dictionary<int, int> _reservationProgressIndices = new Dictionary<int, int>();
         private readonly Dictionary<int, GridPoint> _manualOverrideConfirmedGrids = new Dictionary<int, GridPoint>();
         private readonly Dictionary<int, GridPoint> _manualExitStartConfirmedGrids = new Dictionary<int, GridPoint>();
+        private readonly Dictionary<int, AuthorizationFailureDiagnostic> _authorizationFailures = new Dictionary<int, AuthorizationFailureDiagnostic>();
+        private readonly Dictionary<int, float> _authorizationFailureLogTimes = new Dictionary<int, float>();
+
+        public sealed class AuthorizationFailureDiagnostic
+        {
+            public GridPoint FromGrid { get; init; }
+            public GridPoint ToGrid { get; init; }
+            public string Reason { get; init; }
+            public int? BlockingRobotId { get; init; }
+        }
+
+        public bool TryGetAuthorizationFailure(int robotId, out AuthorizationFailureDiagnostic diagnostic)
+        {
+            // 获取指定机器人最近一次未通过的路径授权诊断信息。
+            // robotId: 目标机器人全局唯一编号。
+            return _authorizationFailures.TryGetValue(robotId, out diagnostic);
+        }
 
         public void ResetProgressWatchdog(int robotId)
         {
@@ -26,6 +43,8 @@ namespace WarehouseGridSimulation.Core.Traffic
             // robotId: 机器人全局唯一标识编号。
             _reservationProgressTimes.Remove(robotId);
             _reservationProgressIndices.Remove(robotId);
+            _authorizationFailures.Remove(robotId);
+            _authorizationFailureLogTimes.Remove(robotId);
         }
 
         public void RemoveRobot(int robotId)
@@ -42,6 +61,8 @@ namespace WarehouseGridSimulation.Core.Traffic
             // 清空所有机器人的预约进展看门狗记录与人工控制状态。
             _reservationProgressTimes.Clear();
             _reservationProgressIndices.Clear();
+            _authorizationFailures.Clear();
+            _authorizationFailureLogTimes.Clear();
             _manualOverrideConfirmedGrids.Clear();
             _manualExitStartConfirmedGrids.Clear();
         }
@@ -52,10 +73,12 @@ namespace WarehouseGridSimulation.Core.Traffic
             GridReservationManager reservationManager,
             SimulationConfig config,
             ISet<int> manualOverrideRobotIds,
-            float dt)
+            float dt,
+            float simulationTime,
+            Action<string> logAction)
         {
             // 推进机群三格移动闭塞与路径前瞻步数动态授权。
-            // robots: 当前受控的机器人列表; motionControllers: 运动控制器映射表; reservationManager: 栅格时空预约管理器; config: 仿真配置; manualOverrideRobotIds: 处于人工接管的机器人编号集合; dt: 步进时间间隔。
+            // robots: 当前受控的机器人列表; motionControllers: 运动控制器映射表; reservationManager: 栅格时空预约管理器; config: 仿真配置; manualOverrideRobotIds: 处于人工接管的机器人编号集合; dt: 步进时间间隔; simulationTime: 当前物理仿真累计时间; logAction: 交通诊断日志输出委托。
             if (robots == null || reservationManager == null) return;
 
             foreach (var robot in robots)
@@ -75,12 +98,12 @@ namespace WarehouseGridSimulation.Core.Traffic
 
                         if (reservationManager.TryAcquireStepAuthorization(robot.Id, fromGrid, toGrid, out string failReason))
                         {
-                            controller.UpdateAuthorization(toIndex);
+                            controller.UpdateAuthorization(toIndex); if (_authorizationFailures.TryGetValue(robot.Id, out var previousFailure)) { logAction?.Invoke($"[交通授权恢复] 机器人 #{robot.Id}: {previousFailure.FromGrid} -> {previousFailure.ToGrid} 已获授权。"); } _authorizationFailures.Remove(robot.Id);
                         }
                         else
                         {
-                            reservationManager.AccumulateWaitTime(robot.Id, fromGrid, dt, failReason);
-                            break;
+                            _authorizationFailures[robot.Id] = new AuthorizationFailureDiagnostic { FromGrid = fromGrid, ToGrid = toGrid, Reason = failReason, BlockingRobotId = reservationManager.GetBlockingRobotId(robot.Id, fromGrid, toGrid) }; reservationManager.AccumulateWaitTime(robot.Id, fromGrid, dt, failReason);
+                            if (!_authorizationFailureLogTimes.TryGetValue(robot.Id, out float lastLogTime) || simulationTime - lastLogTime >= 1f) { _authorizationFailureLogTimes[robot.Id] = simulationTime; logAction?.Invoke($"[交通授权受阻] 机器人 #{robot.Id}: {fromGrid} -> {toGrid}; 原因: {failReason}"); } break;
                         }
                     }
                 }

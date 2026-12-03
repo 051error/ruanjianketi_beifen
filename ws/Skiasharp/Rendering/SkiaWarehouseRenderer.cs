@@ -685,7 +685,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             // 在左下角使用 SkiaSharp 绘制机群宏观整体状态或单机精细化状态监测数据表格。
             bool showSingleRobotDetail = (mode == SimulationMode.SingleRobot) || (selectedRobotId.HasValue);
             float cardWidth = 340f;
-            int rowCount = showSingleRobotDetail ? 4 : 3;
+            int rowCount = showSingleRobotDetail ? 6 : 3;
             float rowH = 22f;
             float cardHeight = isMinimized ? 32f : (36f + rowCount * rowH + 8f);
             float cardX = 12f;
@@ -828,12 +828,13 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
                     string cargoStr = robot != null ? (robot.HasCargo ? "负载" : "空载") : "-";
 
-                    rows = new string[4, 4]
+                    string authorizationStr = robot == null ? "-" : robot.CurrentTargetIndex + " / " + robot.AuthorizedIndex;
+                    rows = new string[6, 4]
                     {
                         { "机器人ID", idStr, "电量", batteryStr },
                         { "位置", posStr, "速度", speedStr },
                         { "朝向", headingStr, "目标位置", targetStr },
-                        { "任务状态", taskStatusStr, "载货状态", cargoStr }
+                        { "任务状态", taskStatusStr, "载货状态", cargoStr }, { "授权索引", authorizationStr, "等待时间", (robot?.WaitTimeSeconds ?? 0f).ToString("F1") + "s" }, { "受阻原因", robot?.AuthorizationFailureReason ?? "-", "阻塞机器人", robot?.BlockingRobotId.HasValue == true ? "#" + robot.BlockingRobotId.Value : "-" },
                     };
                 }
 

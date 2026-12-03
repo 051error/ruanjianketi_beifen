@@ -26,6 +26,7 @@ namespace WarehouseGridSimulation.Core.Engine
                 var mc = engine.GetMotionController(r.Id);
 
                 int? blockingId = null;
+                string failureReason = null;
                 if (mc != null && mc.HasPath && mc.CurrentPath.Count > 0)
                 {
                     int nextIdx = mc.AuthorizedIndex + 1;
@@ -37,9 +38,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     }
                 }
 
-                return new RobotSnapshot
-                {
-                    Id = r.Id,
+                if (engine.TrafficCoordinator.TryGetAuthorizationFailure(r.Id, out var diagnostic)) { failureReason = diagnostic.Reason; blockingId ??= diagnostic.BlockingRobotId; } return new RobotSnapshot { Id = r.Id,
                     Position = r.Position,
                     PreviousPosition = r.PreviousPosition,
                     GridPosition = r.GridPosition,
@@ -56,11 +55,13 @@ namespace WarehouseGridSimulation.Core.Engine
                     HasCollided = r.HasCollided,
                     CurrentPath = mc?.CurrentPath?.ToList() ?? new List<GridPoint>(),
                     CurrentTargetIndex = mc?.CurrentTargetIndex ?? 0,
+                    AuthorizedIndex = mc?.AuthorizedIndex ?? 0,
                     TargetGrid = mc?.CurrentTargetGrid,
                     IsAwaitingAuthorization = mc?.IsAwaitingAuthorization ?? false,
                     WaitTimeSeconds = engine.ReservationManager.GetRobotWaitTime(r.Id),
                     BatteryPercentage = r.BatteryPercentage,
-                    BlockingRobotId = blockingId
+                    BlockingRobotId = blockingId,
+                    AuthorizationFailureReason = failureReason
                 };
             }).ToList();
 
