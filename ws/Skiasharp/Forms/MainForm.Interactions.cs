@@ -1,10 +1,12 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms;
 using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Skia.Rendering;
 
 namespace WarehouseGridSimulation.Skia.Forms
@@ -17,10 +19,25 @@ namespace WarehouseGridSimulation.Skia.Forms
         private void HandleLoadMap()
         {
             // 选择、确认并加载新的地图 JSON 文件。
+            string defaultMapsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps");
+            if (!Directory.Exists(defaultMapsDir))
+            {
+                var dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+                for (int i = 0; i < 6 && dir != null; i++)
+                {
+                    string candidate = Path.Combine(dir.FullName, "maps");
+                    if (Directory.Exists(candidate)) { defaultMapsDir = candidate; break; }
+                    string candWs = Path.Combine(dir.FullName, "Skiasharp", "maps");
+                    if (Directory.Exists(candWs)) { defaultMapsDir = candWs; break; }
+                    dir = dir.Parent;
+                }
+            }
+
             using var dialog = new OpenFileDialog
             {
                 Filter = "地图文件 (*.json)|*.json|所有文件 (*.*)|*.*",
-                Title = "选择地图 JSON 文件"
+                Title = "选择地图 JSON 文件",
+                InitialDirectory = Directory.Exists(defaultMapsDir) ? defaultMapsDir : AppDomain.CurrentDomain.BaseDirectory
             };
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
             var confirmation = MessageBox.Show(
@@ -91,6 +108,27 @@ namespace WarehouseGridSimulation.Skia.Forms
             {
                 _btnDeleteRobot.Enabled = _uiController.SelectedRobotId.HasValue;
             }
+            UpdateSortingNavigationButtons();
+        }
+
+        private void UpdateSortingNavigationButtons()
+        {
+            // 根据是否处于暂停状态更新分拣模式停止/继续按钮外观与文本。
+            if (_btnStopSorting == null) return;
+            if (_uiController.IsNavigationPaused)
+            {
+                _btnStopSorting.Text = "▶ 继续分拣";
+                _btnStopSorting.BackColor = Color.FromArgb(230, 245, 255);
+                _btnStopSorting.ForeColor = Color.FromArgb(0, 100, 200);
+                _btnStopSorting.FlatAppearance.BorderColor = Color.FromArgb(140, 190, 240);
+            }
+            else
+            {
+                _btnStopSorting.Text = "⏹ 停止分拣";
+                _btnStopSorting.BackColor = Color.FromArgb(250, 245, 240);
+                _btnStopSorting.ForeColor = Color.FromArgb(180, 80, 0);
+                _btnStopSorting.FlatAppearance.BorderColor = Color.FromArgb(220, 180, 140);
+            }
         }
 
         private void OnModeSelectedIndexChanged(object sender, EventArgs e)
@@ -127,10 +165,59 @@ namespace WarehouseGridSimulation.Skia.Forms
             _skiaCanvas?.Invalidate();
         }
 
+        private bool _isUpdatingRobotCountDropdown;
+
+        private void OnSortingRobotCountSelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_isUpdatingRobotCountDropdown) return;
+            if (_cmbSortingRobotCount?.SelectedItem is int count)
+            {
+                _isUpdatingRobotCountDropdown = true;
+                if (_cmbRobotCount != null && _cmbRobotCount.SelectedItem is int c && c != count)
+                {
+                    _cmbRobotCount.SelectedItem = count;
+                }
+                _isUpdatingRobotCountDropdown = false;
+
+                _uiController.ChangeRobotCount(count);
+                UpdateRobotStatusList(true);
+                UpdateSortingManualControlButtons();
+                _skiaCanvas?.Invalidate();
+            }
+        }
+
+        private void SyncRobotCountDropdowns(int currentCount)
+        {
+            _isUpdatingRobotCountDropdown = true;
+            if (_cmbSortingRobotCount != null)
+            {
+                if (_cmbSortingRobotCount.Items.Contains(currentCount))
+                {
+                    _cmbSortingRobotCount.SelectedItem = currentCount;
+                }
+                else
+                {
+                    _cmbSortingRobotCount.SelectedIndex = -1;
+                }
+            }
+            if (_cmbRobotCount != null)
+            {
+                if (_cmbRobotCount.Items.Contains(currentCount))
+                {
+                    _cmbRobotCount.SelectedItem = currentCount;
+                }
+                else
+                {
+                    _cmbRobotCount.SelectedIndex = -1;
+                }
+            }
+            _isUpdatingRobotCountDropdown = false;
+        }
+
         private void HandleSortingRandomizeRobots()
         {
-            // 随机重排分拣机群与目标点。
-            int currentCount = _app.Robots.Count > 0 ? _app.Robots.Count : 20;
+            // 随机生成分拣机群与对角目标点。
+            int currentCount = GetSelectedRobotCount();
             _uiController.RandomizeMultiRobotFleet(currentCount);
             UpdateRobotStatusList(true);
             UpdateSortingManualControlButtons();
@@ -139,22 +226,67 @@ namespace WarehouseGridSimulation.Skia.Forms
 
         private void HandleStartSortingNavigation()
         {
+            if (_uiController.IsNavigationPaused)
+            {
+                // 若处于暂停分拣状态，点击启动按钮直接恢复按原规划路线继续执行分拣任务
+                _uiController.ResumeMultiNavigation();
+                UpdateSortingNavigationButtons();
+                _skiaCanvas?.Invalidate();
+                return;
+            }
+
             // 启动分拣机群协同导航调度。
             var planner = _cmbSortingAlgorithm?.SelectedItem as IMultiAgentPathPlanner ?? MultiAgentPlannerRegistry.Default;
-            _uiController.StartMultiNavigation(planner, new MultiAgentPlanOptions
+            _uiController.StartSortingNavigation(planner, new MultiAgentPlanOptions
             {
                 WhcaWindowK = (int)(_numSortingWhcaK?.Value ?? 18),
                 EcbsSuboptimality = (double)(_numSortingEcbsW?.Value ?? 1.30m),
                 TimeoutMilliseconds = 4000
             });
+            UpdateSortingNavigationButtons();
             _skiaCanvas?.Invalidate();
         }
 
         private void HandleStopSortingNavigation()
         {
-            // 停止分拣协同调度。
-            _uiController.StopMultiNavigation();
+            if (_uiController.IsNavigationPaused)
+            {
+                // 再次点击“继续分拣”按钮：所有机器人按之前规划的路径继续进行分拣任务
+                _uiController.ResumeMultiNavigation();
+            }
+            else
+            {
+                // 按下“停止分拣”按钮：所有机器人暂停运动，下发制动信号 (按最大减速度减速)，不清除任何资源
+                _uiController.PauseMultiNavigation();
+            }
+            UpdateSortingNavigationButtons();
             _skiaCanvas?.Invalidate();
+        }
+
+        private void HandleGenerateSortingTask()
+        {
+            // 随机生成并向任务池派发一条分拣任务。
+            var map = _app.CurrentMap;
+            if (map == null) return;
+            var picks = map.PickStations.ToList();
+            var drops = map.DropStations.ToList();
+            if (picks.Count == 0 || drops.Count == 0) return;
+
+            var random = new Random();
+            var pick = picks[random.Next(picks.Count)];
+            var drop = drops[random.Next(drops.Count)];
+            var cargo = (CargoType)random.Next(0, 5);
+            string skuCode = $"SKU-{(char)('A' + random.Next(0, 26))}-{random.Next(100, 999)}";
+            int priority = random.Next(1, 4);
+
+            _uiController.SortingTaskManager.Enqueue(pick, drop, cargo, skuCode, priority, _app.Engine?.SimulationTime ?? 0.0);
+            UpdateSortingTaskList(true);
+        }
+
+        private void HandleClearCompletedSortingTasks()
+        {
+            // 清理已结束的分拣任务并刷新任务看板。
+            UpdateSortingTaskList(true);
         }
 
         private void HandleAddRobot()
@@ -164,6 +296,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             if (newId.HasValue)
             {
                 _uiController.SelectRobot(newId.Value);
+                SyncRobotCountDropdowns(_app.Robots.Count);
                 UpdateRobotStatusList(true);
                 UpdateSortingManualControlButtons();
                 _skiaCanvas?.Invalidate();
@@ -187,6 +320,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             if (confirm == DialogResult.Yes)
             {
                 _uiController.DeleteRobot(selId.Value);
+                SyncRobotCountDropdowns(_app.Robots.Count);
                 UpdateRobotStatusList(true);
                 UpdateSortingManualControlButtons();
                 _skiaCanvas?.Invalidate();
@@ -316,14 +450,26 @@ namespace WarehouseGridSimulation.Skia.Forms
 
         private void OnRobotCountSelectedIndexChanged(object sender, EventArgs e)
         {
-            // 根据新的数量重新生成机群。
-            _uiController.ChangeRobotCount(GetSelectedRobotCount());
+            if (_isUpdatingRobotCountDropdown) return;
+            int count = GetSelectedRobotCount();
+            _isUpdatingRobotCountDropdown = true;
+            if (_cmbSortingRobotCount != null && _cmbSortingRobotCount.SelectedItem is int sc && sc != count)
+            {
+                _cmbSortingRobotCount.SelectedItem = count;
+            }
+            _isUpdatingRobotCountDropdown = false;
+
+            _uiController.ChangeRobotCount(count);
             _skiaCanvas?.Invalidate();
         }
 
         private int GetSelectedRobotCount()
         {
             // 返回当前选择的机器人数量。
+            if (_uiController?.CurrentMode == SimulationMode.Sorting && _cmbSortingRobotCount?.SelectedItem is int sortingCount)
+            {
+                return sortingCount;
+            }
             return _cmbRobotCount?.SelectedItem is int count ? count : 20;
         }
 

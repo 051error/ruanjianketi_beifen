@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>disable</Nullable>
+    <RootNamespace>WarehouseGridSimulation.MapEditor</RootNamespace>
+    <AssemblyName>WarehouseGridSimulation.MapEditor</AssemblyName>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\WarehouseGridSimulation.Core.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -6,6 +6,7 @@ using WarehouseGridSimulation.Core.Engine;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Planning;
+using WarehouseGridSimulation.Core.Traffic;
 
 namespace WarehouseGridSimulation.Core.App
 {
@@ -32,9 +33,10 @@ namespace WarehouseGridSimulation.Core.App
                 return MultiAgentPlanResult.Fail("存在人工控制中或等待栅格确认的机器人，请先完成退出手动控制后再执行多机协同规划。");
             }
             var selectedPlanner = planner ?? engine.MultiAgentPathPlanner ?? MultiAgentPlannerRegistry.Default;
+            var planOptions = options ?? new MultiAgentPlanOptions();
             var tasks = new List<AgentTask>();
             for (int index = 0; index < robots.Count && index < targets.Count; index++) tasks.Add(new AgentTask(robots[index].Id, robots[index].ConfirmedGrid, targets[index]));
-            var result = selectedPlanner.Plan(currentMap, tasks, options ?? new MultiAgentPlanOptions());
+            var result = selectedPlanner.Plan(currentMap, tasks, planOptions);
             if (!result.Success || result.IsTimeout) return result;
             for (int index = 0; index < robots.Count && index < result.AgentPaths.Count; index++) engine.LoadRobotPathWithCentering(robots[index].Id, result.AgentPaths[index], 0);
             engine.Start();
@@ -110,10 +112,11 @@ namespace WarehouseGridSimulation.Core.App
             SimulationEngine engine,
             long currentEngineGeneration,
             GridMap currentMap,
-            Action<RobotPathPlanningCompletedEvent> onCompleted)
+            Action<RobotPathPlanningCompletedEvent> onCompleted,
+            Func<GridPoint, bool> customBlocked = null)
         {
             // 在后台规划指定机器人的无尽模式后续航段。
-            // target: 下一个目标栅格; onCompleted: 异步规划完成回调。
+            // target: 下一个目标栅格; onCompleted: 异步规划完成回调; customBlocked: 可选的自定义动态障碍或单向通道禁行过滤器。
             var capturedEngine = engine;
             if (capturedEngine == null || expectedGeneration != currentEngineGeneration) return false;
             var robot = capturedEngine.GetRobot(robotId);
@@ -127,10 +130,15 @@ namespace WarehouseGridSimulation.Core.App
                 {
                     var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
                     {
-                        TimeoutMilliseconds = 1500,
+                        TimeoutMilliseconds = 2000,
                         WhcaWindowK = 18,
                         EcbsSuboptimality = 1.30,
-                        IsDynamicBlocked = point => dynamicObstacles.Contains(point)
+                        IsDynamicBlocked = point =>
+                        {
+                            if (point == target) return false;
+                            if (dynamicObstacles.Contains(point)) return true;
+                            return customBlocked != null && customBlocked(point);
+                        }
                     });
                     if (result.Success && result.AgentPaths?.Count > 0)
                     {

@@ -1,9 +1,11 @@
 using System;
 using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Skia.Controls;
 using WarehouseGridSimulation.Skia.Rendering;
 using WarehouseGridSimulation.Skia.UI;
@@ -72,6 +74,7 @@ namespace WarehouseGridSimulation.Skia.Forms
         private TabPage _tabSortingDynamics;
 
         // 分拣模式 - 调度配置选项卡控件
+        private ComboBox _cmbSortingRobotCount;
         private ComboBox _cmbSortingAlgorithm;
         private Panel _pnlSortingWhcaParams;
         private NumericUpDown _numSortingWhcaK;
@@ -100,13 +103,19 @@ namespace WarehouseGridSimulation.Skia.Forms
         private TrackBar _trackSortingTurnAccel;
         private Button _btnSortingResetAngular;
 
-        // 分拣模式 - 下半部分机器人管理控件
+        // 分拣模式 - 下半部分机器人管理与任务池看板控件
         private Panel _pnlSortingBottom;
+        private TabControl _tabSortingBottom;
+        private TabPage _tabSortingRobots;
+        private TabPage _tabSortingTasks;
         private Button _btnAddRobot;
         private Button _btnDeleteRobot;
         private Button _btnStartSorting;
         private Button _btnStopSorting;
         private DataGridView _gridRobotStatus;
+        private DataGridView _gridSortingTasks;
+        private Button _btnGenerateTask;
+        private Button _btnClearCompletedTasks;
         private bool _isUpdatingGridSelection;
         private int _robotListUpdateTickCounter;
 
@@ -783,20 +792,81 @@ namespace WarehouseGridSimulation.Skia.Forms
 
         private void BuildSortingDispatchTabContent()
         {
+            _tabSortingDispatch.AutoScroll = true;
+            _tabSortingDispatch.Padding = new Padding(4);
             int y = 8;
+
+            Label lblSortingCountTitle = new Label();
+            lblSortingCountTitle.Text = "机群数量:";
+            lblSortingCountTitle.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblSortingCountTitle.Location = new Point(6, y + 2);
+            lblSortingCountTitle.Size = new Size(65, 20);
+            _tabSortingDispatch.Controls.Add(lblSortingCountTitle);
+
+            _cmbSortingRobotCount = new ComboBox();
+            _cmbSortingRobotCount.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbSortingRobotCount.Font = new Font("Microsoft YaHei", 8.5f);
+            _cmbSortingRobotCount.Location = new Point(73, y);
+            _cmbSortingRobotCount.Size = new Size(72, 24);
+            _cmbSortingRobotCount.Items.AddRange(new object[] { 5, 10, 20, 50, 100, 200 });
+            _cmbSortingRobotCount.SelectedItem = 20;
+            _cmbSortingRobotCount.SelectedIndexChanged += OnSortingRobotCountSelectedIndexChanged;
+            _tabSortingDispatch.Controls.Add(_cmbSortingRobotCount);
+
+            _btnSortingRandomize = new Button();
+            _btnSortingRandomize.Text = "随机生成机群与目标";
+            _btnSortingRandomize.Location = new Point(149, y - 1);
+            _btnSortingRandomize.Size = new Size(147, 26);
+            _btnSortingRandomize.BackColor = Color.FromArgb(245, 235, 255);
+            _btnSortingRandomize.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            _btnSortingRandomize.ForeColor = Color.FromArgb(120, 50, 180);
+            _btnSortingRandomize.Cursor = Cursors.Hand;
+            _btnSortingRandomize.Click += delegate { HandleSortingRandomizeRobots(); };
+            _tabSortingDispatch.Controls.Add(_btnSortingRandomize);
+            y += 30;
+
+            _chkSortingShowTargetLines = new CheckBox();
+            _chkSortingShowTargetLines.Text = "目标配对连线";
+            _chkSortingShowTargetLines.Font = new Font("Microsoft YaHei", 8.5f);
+            _chkSortingShowTargetLines.Checked = true;
+            _chkSortingShowTargetLines.Location = new Point(6, y);
+            _chkSortingShowTargetLines.Size = new Size(138, 22);
+            _chkSortingShowTargetLines.CheckedChanged += delegate
+            {
+                _chkShowTargetLinesChecked = _chkSortingShowTargetLines.Checked;
+                _skiaCanvas?.Invalidate();
+            };
+            _tabSortingDispatch.Controls.Add(_chkSortingShowTargetLines);
+
+            _chkSortingEndlessMode = new CheckBox();
+            _chkSortingEndlessMode.Text = "持续协同巡航";
+            _chkSortingEndlessMode.Font = new Font("Microsoft YaHei", 8.5f);
+            _chkSortingEndlessMode.Checked = true;
+            _chkSortingEndlessMode.ForeColor = Color.FromArgb(180, 80, 0);
+            _chkSortingEndlessMode.Location = new Point(150, y);
+            _chkSortingEndlessMode.Size = new Size(146, 22);
+            _chkSortingEndlessMode.CheckedChanged += delegate
+            {
+                _uiController.SetEndlessMode(_chkSortingEndlessMode.Checked);
+            };
+            _tabSortingDispatch.Controls.Add(_chkSortingEndlessMode);
+            y += 26;
+
+            _tabSortingDispatch.Controls.Add(CreateHorizontalSeparator(y, 290, 6));
+            y += 8;
+
             Label lblAlgoTitle = new Label();
-            lblAlgoTitle.Text = "多机协同调度算法:";
+            lblAlgoTitle.Text = "协同算法:";
             lblAlgoTitle.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
-            lblAlgoTitle.Location = new Point(6, y);
-            lblAlgoTitle.Size = new Size(300, 20);
+            lblAlgoTitle.Location = new Point(6, y + 2);
+            lblAlgoTitle.Size = new Size(65, 20);
             _tabSortingDispatch.Controls.Add(lblAlgoTitle);
-            y += 22;
 
             _cmbSortingAlgorithm = new ComboBox();
             _cmbSortingAlgorithm.DropDownStyle = ComboBoxStyle.DropDownList;
             _cmbSortingAlgorithm.Font = new Font("Microsoft YaHei", 8.5f);
-            _cmbSortingAlgorithm.Location = new Point(6, y);
-            _cmbSortingAlgorithm.Size = new Size(300, 24);
+            _cmbSortingAlgorithm.Location = new Point(73, y);
+            _cmbSortingAlgorithm.Size = new Size(223, 24);
             _cmbSortingAlgorithm.SelectedIndexChanged += OnSortingAlgorithmSelectedIndexChanged;
             _tabSortingDispatch.Controls.Add(_cmbSortingAlgorithm);
             y += 28;
@@ -804,19 +874,19 @@ namespace WarehouseGridSimulation.Skia.Forms
             // ECBS 专属参数
             _pnlSortingEcbsParams = new Panel();
             _pnlSortingEcbsParams.Location = new Point(6, y);
-            _pnlSortingEcbsParams.Size = new Size(300, 26);
+            _pnlSortingEcbsParams.Size = new Size(290, 24);
             _pnlSortingEcbsParams.Visible = true;
 
             Label lblEcbsW = new Label();
             lblEcbsW.Text = "次优解因子 w:";
             lblEcbsW.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
-            lblEcbsW.Location = new Point(0, 3);
-            lblEcbsW.Size = new Size(110, 20);
+            lblEcbsW.Location = new Point(0, 2);
+            lblEcbsW.Size = new Size(92, 20);
             _pnlSortingEcbsParams.Controls.Add(lblEcbsW);
 
             _numSortingEcbsW = new NumericUpDown();
-            _numSortingEcbsW.Location = new Point(120, 1);
-            _numSortingEcbsW.Size = new Size(175, 22);
+            _numSortingEcbsW.Location = new Point(96, 0);
+            _numSortingEcbsW.Size = new Size(194, 22);
             _numSortingEcbsW.DecimalPlaces = 2;
             _numSortingEcbsW.Minimum = 1.05m;
             _numSortingEcbsW.Maximum = 2.50m;
@@ -828,19 +898,19 @@ namespace WarehouseGridSimulation.Skia.Forms
             // WHCA* 专属参数
             _pnlSortingWhcaParams = new Panel();
             _pnlSortingWhcaParams.Location = new Point(6, y);
-            _pnlSortingWhcaParams.Size = new Size(300, 26);
+            _pnlSortingWhcaParams.Size = new Size(290, 24);
             _pnlSortingWhcaParams.Visible = false;
 
             Label lblWhcaK = new Label();
             lblWhcaK.Text = "时间窗口 K (步长):";
             lblWhcaK.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
-            lblWhcaK.Location = new Point(0, 3);
+            lblWhcaK.Location = new Point(0, 2);
             lblWhcaK.Size = new Size(110, 20);
             _pnlSortingWhcaParams.Controls.Add(lblWhcaK);
 
             _numSortingWhcaK = new NumericUpDown();
-            _numSortingWhcaK.Location = new Point(120, 1);
-            _numSortingWhcaK.Size = new Size(175, 22);
+            _numSortingWhcaK.Location = new Point(116, 0);
+            _numSortingWhcaK.Size = new Size(174, 22);
             _numSortingWhcaK.Minimum = 4;
             _numSortingWhcaK.Maximum = 64;
             _numSortingWhcaK.Value = 18;
@@ -849,49 +919,10 @@ namespace WarehouseGridSimulation.Skia.Forms
             _tabSortingDispatch.Controls.Add(_pnlSortingWhcaParams);
             y += 28;
 
-            _btnSortingRandomize = new Button();
-            _btnSortingRandomize.Text = "随机重排机群与目标点";
-            _btnSortingRandomize.Location = new Point(6, y);
-            _btnSortingRandomize.Size = new Size(300, 28);
-            _btnSortingRandomize.BackColor = Color.FromArgb(245, 235, 255);
-            _btnSortingRandomize.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
-            _btnSortingRandomize.ForeColor = Color.FromArgb(120, 50, 180);
-            _btnSortingRandomize.Cursor = Cursors.Hand;
-            _btnSortingRandomize.Click += delegate { HandleSortingRandomizeRobots(); };
-            _tabSortingDispatch.Controls.Add(_btnSortingRandomize);
-            y += 32;
-
-            _chkSortingShowTargetLines = new CheckBox();
-            _chkSortingShowTargetLines.Text = "开启目标连线";
-            _chkSortingShowTargetLines.Font = new Font("Microsoft YaHei", 8.5f);
-            _chkSortingShowTargetLines.Checked = true;
-            _chkSortingShowTargetLines.Location = new Point(6, y);
-            _chkSortingShowTargetLines.Size = new Size(140, 22);
-            _chkSortingShowTargetLines.CheckedChanged += delegate
-            {
-                _chkShowTargetLinesChecked = _chkSortingShowTargetLines.Checked;
-                _skiaCanvas?.Invalidate();
-            };
-            _tabSortingDispatch.Controls.Add(_chkSortingShowTargetLines);
-
-            _chkSortingEndlessMode = new CheckBox();
-            _chkSortingEndlessMode.Text = "开启无尽巡航";
-            _chkSortingEndlessMode.Font = new Font("Microsoft YaHei", 8.5f);
-            _chkSortingEndlessMode.Checked = true;
-            _chkSortingEndlessMode.ForeColor = Color.FromArgb(180, 80, 0);
-            _chkSortingEndlessMode.Location = new Point(155, y);
-            _chkSortingEndlessMode.Size = new Size(150, 22);
-            _chkSortingEndlessMode.CheckedChanged += delegate
-            {
-                _uiController.SetEndlessMode(_chkSortingEndlessMode.Checked);
-            };
-            _tabSortingDispatch.Controls.Add(_chkSortingEndlessMode);
-            y += 26;
-
             _btnSortingConfirmManual = new Button();
-            _btnSortingConfirmManual.Text = "确认手动控制选中小车";
+            _btnSortingConfirmManual.Text = "手动接管选中小车";
             _btnSortingConfirmManual.Location = new Point(6, y);
-            _btnSortingConfirmManual.Size = new Size(144, 26);
+            _btnSortingConfirmManual.Size = new Size(142, 26);
             _btnSortingConfirmManual.Font = new Font("Microsoft YaHei", 8f, FontStyle.Bold);
             _btnSortingConfirmManual.BackColor = Color.FromArgb(255, 245, 220);
             _btnSortingConfirmManual.ForeColor = Color.FromArgb(180, 80, 0);
@@ -901,8 +932,8 @@ namespace WarehouseGridSimulation.Skia.Forms
 
             _btnSortingExitManual = new Button();
             _btnSortingExitManual.Text = "退出手动控制";
-            _btnSortingExitManual.Location = new Point(156, y);
-            _btnSortingExitManual.Size = new Size(144, 26);
+            _btnSortingExitManual.Location = new Point(154, y);
+            _btnSortingExitManual.Size = new Size(142, 26);
             _btnSortingExitManual.Font = new Font("Microsoft YaHei", 8f);
             _btnSortingExitManual.Cursor = Cursors.Hand;
             _btnSortingExitManual.Click += delegate { HandleExitManualControl(); };
@@ -910,11 +941,11 @@ namespace WarehouseGridSimulation.Skia.Forms
             y += 30;
 
             _lblSortingInfo = new Label();
-            _lblSortingInfo.Text = "机群待命就绪";
+            _lblSortingInfo.Text = "机群: 20台 | 目标: 20个 (就绪待命)";
             _lblSortingInfo.Font = new Font("Microsoft YaHei", 8.5f);
             _lblSortingInfo.ForeColor = Color.FromArgb(40, 140, 60);
             _lblSortingInfo.Location = new Point(6, y);
-            _lblSortingInfo.Size = new Size(300, 34);
+            _lblSortingInfo.Size = new Size(290, 32);
             _tabSortingDispatch.Controls.Add(_lblSortingInfo);
         }
 
@@ -1167,13 +1198,23 @@ namespace WarehouseGridSimulation.Skia.Forms
             _pnlSortingBottom.Controls.Add(sep);
             y += 4;
 
-            // 机器人状态列表表格
+            // 下半部分采用双分页 TabControl: 机器人机群 vs 分拣任务池
+            _tabSortingBottom = new TabControl();
+            _tabSortingBottom.Location = new Point(4, y);
+            _tabSortingBottom.Size = new Size(310, _pnlSortingBottom.ClientSize.Height - y - 4);
+            _tabSortingBottom.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _tabSortingBottom.Font = new Font("Microsoft YaHei", 8.5f);
+
+            _tabSortingRobots = new TabPage("🤖 机群状态");
+            _tabSortingRobots.BackColor = Color.White;
+            _tabSortingTasks = new TabPage("📋 任务看板");
+            _tabSortingTasks.BackColor = Color.White;
+
+            // 1. 机器人状态列表表格
             _gridRobotStatus = new DataGridView();
-            _gridRobotStatus.Location = new Point(6, y);
-            _gridRobotStatus.Size = new Size(306, _pnlSortingBottom.ClientSize.Height - y - 6);
-            _gridRobotStatus.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _gridRobotStatus.Dock = DockStyle.Fill;
             _gridRobotStatus.BackgroundColor = Color.White;
-            _gridRobotStatus.BorderStyle = BorderStyle.Fixed3D;
+            _gridRobotStatus.BorderStyle = BorderStyle.None;
             _gridRobotStatus.RowHeadersVisible = false;
             _gridRobotStatus.AllowUserToAddRows = false;
             _gridRobotStatus.AllowUserToDeleteRows = false;
@@ -1204,16 +1245,91 @@ namespace WarehouseGridSimulation.Skia.Forms
 
             _gridRobotStatus.Columns.AddRange(colId, colStatus, colPos, colTarget, colBattery);
             _gridRobotStatus.SelectionChanged += OnGridRobotStatusSelectionChanged;
-            _pnlSortingBottom.Controls.Add(_gridRobotStatus);
+            _tabSortingRobots.Controls.Add(_gridRobotStatus);
+
+            // 2. 分拣任务池看板
+            Panel pnlTaskToolbar = new Panel();
+            pnlTaskToolbar.Dock = DockStyle.Top;
+            pnlTaskToolbar.Height = 32;
+            pnlTaskToolbar.BackColor = Color.FromArgb(248, 250, 253);
+
+            _btnGenerateTask = new Button();
+            _btnGenerateTask.Text = "➕ 派发分拣任务";
+            _btnGenerateTask.Location = new Point(4, 2);
+            _btnGenerateTask.Size = new Size(142, 26);
+            _btnGenerateTask.BackColor = Color.FromArgb(235, 250, 240);
+            _btnGenerateTask.ForeColor = Color.FromArgb(20, 120, 60);
+            _btnGenerateTask.Font = new Font("Microsoft YaHei", 8f, FontStyle.Bold);
+            _btnGenerateTask.FlatStyle = FlatStyle.Flat;
+            _btnGenerateTask.FlatAppearance.BorderColor = Color.FromArgb(140, 210, 170);
+            _btnGenerateTask.Cursor = Cursors.Hand;
+            _btnGenerateTask.Click += delegate { HandleGenerateSortingTask(); };
+            pnlTaskToolbar.Controls.Add(_btnGenerateTask);
+
+            _btnClearCompletedTasks = new Button();
+            _btnClearCompletedTasks.Text = "🧹 清理已完成";
+            _btnClearCompletedTasks.Location = new Point(152, 2);
+            _btnClearCompletedTasks.Size = new Size(142, 26);
+            _btnClearCompletedTasks.BackColor = Color.FromArgb(245, 245, 245);
+            _btnClearCompletedTasks.ForeColor = Color.FromArgb(80, 90, 100);
+            _btnClearCompletedTasks.Font = new Font("Microsoft YaHei", 8f, FontStyle.Bold);
+            _btnClearCompletedTasks.FlatStyle = FlatStyle.Flat;
+            _btnClearCompletedTasks.FlatAppearance.BorderColor = Color.FromArgb(200, 205, 215);
+            _btnClearCompletedTasks.Cursor = Cursors.Hand;
+            _btnClearCompletedTasks.Click += delegate { HandleClearCompletedSortingTasks(); };
+            pnlTaskToolbar.Controls.Add(_btnClearCompletedTasks);
+
+            _gridSortingTasks = new DataGridView();
+            _gridSortingTasks.Dock = DockStyle.Fill;
+            _gridSortingTasks.BackgroundColor = Color.White;
+            _gridSortingTasks.BorderStyle = BorderStyle.None;
+            _gridSortingTasks.RowHeadersVisible = false;
+            _gridSortingTasks.AllowUserToAddRows = false;
+            _gridSortingTasks.AllowUserToDeleteRows = false;
+            _gridSortingTasks.AllowUserToResizeRows = false;
+            _gridSortingTasks.ReadOnly = true;
+            _gridSortingTasks.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _gridSortingTasks.MultiSelect = false;
+            _gridSortingTasks.Font = new Font("Microsoft YaHei", 8f);
+            _gridSortingTasks.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei", 8f, FontStyle.Bold);
+            _gridSortingTasks.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(240, 244, 250);
+            _gridSortingTasks.ColumnHeadersDefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            _gridSortingTasks.EnableHeadersVisualStyles = false;
+            _gridSortingTasks.RowTemplate.Height = 22;
+            _gridSortingTasks.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(248, 251, 255);
+            _gridSortingTasks.DefaultCellStyle.SelectionBackColor = Color.FromArgb(205, 230, 255);
+            _gridSortingTasks.DefaultCellStyle.SelectionForeColor = Color.FromArgb(20, 35, 60);
+
+            var colTaskId = new DataGridViewTextBoxColumn { HeaderText = "ID", Width = 38, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskId.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            var colTaskRobot = new DataGridViewTextBoxColumn { HeaderText = "车号", Width = 42, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskRobot.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            var colTaskCargo = new DataGridViewTextBoxColumn { HeaderText = "品类", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskCargo.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            var colTaskPick = new DataGridViewTextBoxColumn { HeaderText = "上货", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskPick.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            var colTaskDrop = new DataGridViewTextBoxColumn { HeaderText = "卸货", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskDrop.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            var colTaskStatus = new DataGridViewTextBoxColumn { HeaderText = "状态", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
+            colTaskStatus.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+
+            _gridSortingTasks.Columns.AddRange(colTaskId, colTaskRobot, colTaskCargo, colTaskPick, colTaskDrop, colTaskStatus);
+
+            _tabSortingTasks.Controls.Add(_gridSortingTasks);
+            _tabSortingTasks.Controls.Add(pnlTaskToolbar);
+
+            _tabSortingBottom.TabPages.Add(_tabSortingRobots);
+            _tabSortingBottom.TabPages.Add(_tabSortingTasks);
+            _pnlSortingBottom.Controls.Add(_tabSortingBottom);
         }
 
-        private Panel CreateHorizontalSeparator(int top, int width = 310)
+        private Panel CreateHorizontalSeparator(int top, int width = 310, int left = 14)
         {
             // 创建统一风格的水平分割线控件。
-            // top: 控件距离容器顶部的 Y 轴像素坐标；width: 分割线宽度。
+            // top: 控件距离容器顶部的 Y 轴像素坐标；width: 分割线宽度；left: 左侧起始 X 坐标。
             Panel line = new Panel();
             line.Size = new Size(width, 1);
-            line.Location = new Point(14, top);
+            line.Location = new Point(left, top);
             line.BackColor = Color.FromArgb(225, 230, 235);
             return line;
         }
@@ -1314,7 +1430,7 @@ namespace WarehouseGridSimulation.Skia.Forms
 
         private void UpdateSortingAlgoParamsVisibility()
         {
-            // 动态显隐分拣模式调度算法专属参数微调面板。
+            // 动态显隐分拣模式调度算法专属参数微调面板并自适应流式排版。
             if (_cmbSortingAlgorithm == null || _pnlSortingMode == null) return;
 
             string selectedId = (_cmbSortingAlgorithm.SelectedItem as IMultiAgentPathPlanner)?.Id ?? string.Empty;
@@ -1323,6 +1439,29 @@ namespace WarehouseGridSimulation.Skia.Forms
 
             if (_pnlSortingEcbsParams != null) _pnlSortingEcbsParams.Visible = isEcbs;
             if (_pnlSortingWhcaParams != null) _pnlSortingWhcaParams.Visible = isWhca;
+
+            int currentY = _cmbSortingAlgorithm.Bottom + 6;
+            if (isEcbs && _pnlSortingEcbsParams != null)
+            {
+                _pnlSortingEcbsParams.Top = currentY;
+                currentY = _pnlSortingEcbsParams.Bottom + 6;
+            }
+            else if (isWhca && _pnlSortingWhcaParams != null)
+            {
+                _pnlSortingWhcaParams.Top = currentY;
+                currentY = _pnlSortingWhcaParams.Bottom + 6;
+            }
+
+            if (_btnSortingConfirmManual != null && _btnSortingExitManual != null)
+            {
+                _btnSortingConfirmManual.Top = currentY;
+                _btnSortingExitManual.Top = currentY;
+                currentY = _btnSortingConfirmManual.Bottom + 6;
+            }
+            if (_lblSortingInfo != null)
+            {
+                _lblSortingInfo.Top = currentY;
+            }
         }
 
         private void UpdateSortingModeLayout()
@@ -1431,27 +1570,143 @@ namespace WarehouseGridSimulation.Skia.Forms
                     }
                 }
             }
+
+            UpdateSortingTaskList(force);
         }
 
-        private static string GetRobotStatusText(WarehouseGridSimulation.Core.Engine.RobotSnapshot r)
+        private void UpdateSortingTaskList(bool force = false)
+        {
+            // 刷新分拣模式任务池看板列表数据。
+            // force: 是否忽略降频计数器强制刷新列表。
+            if (_uiController == null || _uiController.CurrentMode != SimulationMode.Sorting) return;
+            if (_gridSortingTasks == null || !_gridSortingTasks.Visible) return;
+
+            var snapshots = _uiController.SortingTaskManager?.GetSnapshots();
+            if (snapshots == null) return;
+
+            if (_gridSortingTasks.Rows.Count != snapshots.Count)
+            {
+                _gridSortingTasks.SuspendLayout();
+                _gridSortingTasks.Rows.Clear();
+                foreach (var s in snapshots)
+                {
+                    _gridSortingTasks.Rows.Add(
+                        $"#{s.TaskId}",
+                        s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "-",
+                        FormatCargoTypeText(s.Cargo),
+                        s.PickStationName ?? "-",
+                        s.DropStationName ?? "-",
+                        FormatSortingTaskStatusText(s));
+                }
+                _gridSortingTasks.ResumeLayout();
+            }
+            else
+            {
+                for (int i = 0; i < snapshots.Count; i++)
+                {
+                    var s = snapshots[i];
+                    var row = _gridSortingTasks.Rows[i];
+                    row.Cells[0].Value = $"#{s.TaskId}";
+                    row.Cells[1].Value = s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "-";
+                    row.Cells[2].Value = FormatCargoTypeText(s.Cargo);
+                    row.Cells[3].Value = s.PickStationName ?? "-";
+                    row.Cells[4].Value = s.DropStationName ?? "-";
+                    row.Cells[5].Value = FormatSortingTaskStatusText(s);
+                }
+            }
+        }
+
+        private static string FormatCargoTypeText(CargoType cargo)
+        {
+            // 获取货物种类的中文友好展示名称。
+            // cargo: 货物种类枚举值。
+            return cargo switch
+            {
+                CargoType.StandardBox => "标准箱",
+                CargoType.Fragile => "易碎品",
+                CargoType.ColdChain => "冷链品",
+                CargoType.HeavyDuty => "重载包",
+                CargoType.SmallParcel => "快件包",
+                _ => "标准箱"
+            };
+        }
+
+        private static string FormatSortingTaskStatusText(SortingTaskSnapshot s)
+        {
+            // 格式化分拣任务状态及当前停留作业进度描述。
+            // s: 分拣任务只读快照。
+            if (s == null) return "-";
+            return s.Status switch
+            {
+                SortingTaskStatus.Pending => "排队中",
+                SortingTaskStatus.MovingToWait => "进站中",
+                SortingTaskStatus.MovingToPick => "前往上货",
+                SortingTaskStatus.Loading => $"上货中({s.CurrentStationTimer:F1}s)",
+                SortingTaskStatus.MovingToDrop => "送货中",
+                SortingTaskStatus.Unloading => $"卸货中({s.CurrentStationTimer:F1}s)",
+                SortingTaskStatus.Completed => "已完成",
+                SortingTaskStatus.Failed => "失败",
+                _ => s.Status.ToString()
+            };
+        }
+
+        private string GetRobotStatusText(WarehouseGridSimulation.Core.Engine.RobotSnapshot r)
         {
             // 获取机器人紧凑状态描述。
             if (r == null) return "-";
             if (r.IsManualOverrideActive) return "人工控制";
             if (r.IsManualExitAwaitingConfirmation) return "退出归正";
             if (r.IsAwaitingAuthorization) return "等待避让";
+            if (_uiController?.CurrentMode == SimulationMode.Sorting)
+            {
+                var task = _uiController.SortingTaskManager?.GetSnapshots()
+                    .FirstOrDefault(s => s.AssignedRobotId == r.Id &&
+                                         s.Status != SortingTaskStatus.Completed &&
+                                         s.Status != SortingTaskStatus.Failed);
+                if (task != null)
+                {
+                    if (task.Status == SortingTaskStatus.Loading) return "装货中";
+                    if (task.Status == SortingTaskStatus.Unloading) return "卸货中";
+                    if (task.Status == SortingTaskStatus.MovingToPick) return "前往上货";
+                    if (task.Status == SortingTaskStatus.MovingToDrop) return "前往卸货";
+                }
+            }
             if (r.HasPath && !r.IsPathCompleted ||
                 r.MotionState == RobotMotionState.TurningLeft ||
                 r.MotionState == RobotMotionState.TurningRight)
             {
                 return "作业中";
             }
+            if (r.IsWaitingForTask) return "等待任务";
             return "空闲";
         }
 
-        private static string GetRobotTargetText(WarehouseGridSimulation.Core.Engine.RobotSnapshot r, int index, System.Collections.Generic.IReadOnlyList<Point> multiTargets)
+        private string GetRobotTargetText(WarehouseGridSimulation.Core.Engine.RobotSnapshot r, int index, System.Collections.Generic.IReadOnlyList<Point> multiTargets)
         {
             // 获取机器人目标栅格坐标描述。
+            // r: 机器人实体状态快照；index: 机器人在机群中的索引；multiTargets: 多机/分拣目标坐标集合。
+            if (_uiController?.CurrentMode == SimulationMode.Sorting)
+            {
+                var task = _uiController.SortingTaskManager?.GetSnapshots()
+                    .FirstOrDefault(s => s.AssignedRobotId == r.Id &&
+                                         s.Status != SortingTaskStatus.Completed &&
+                                         s.Status != SortingTaskStatus.Failed);
+
+                if (task != null)
+                {
+                    if (r.HasCargo || task.Status == SortingTaskStatus.MovingToDrop || task.Status == SortingTaskStatus.Unloading)
+                    {
+                        return $"{task.DropStationName ?? "卸货"}({task.DropPosition.X},{task.DropPosition.Y})";
+                    }
+                    return $"{task.PickStationName ?? "上货"}({task.PickPosition.X},{task.PickPosition.Y})";
+                }
+
+                if (r.IsWaitingForTask)
+                {
+                    return $"等待位({r.GridPosition.X},{r.GridPosition.Y})";
+                }
+            }
+
             if (index >= 0 && index < multiTargets.Count)
             {
                 return $"({multiTargets[index].X},{multiTargets[index].Y})";

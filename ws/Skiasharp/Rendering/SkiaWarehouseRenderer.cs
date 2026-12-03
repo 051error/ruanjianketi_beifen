@@ -8,6 +8,7 @@ using WarehouseGridSimulation.Core.Engine;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Traffic;
 
 namespace WarehouseGridSimulation.Skia.Rendering
 {
@@ -93,6 +94,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
             // 5. 绘制仓储作业站点
             DrawStations(canvas, map, offsetX, offsetY, cellPixels);
+            DrawWaitingZoneArrows(canvas, map, offsetX, offsetY, cellPixels);
 
             if (mode == SimulationMode.SingleRobot)
             {
@@ -259,6 +261,63 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     canvas.DrawRoundRect(rect, bgPaint);
                     canvas.DrawRoundRect(rect, borderPaint);
                 }
+            }
+        }
+
+        private void DrawWaitingZoneArrows(SKCanvas canvas, GridMap map, float ox, float oy, float cellPixels)
+        {
+            // 在等待区网格中心绘制自适应单向流动引导箭头。
+            // canvas: 渲染目标画布; map: 仓储网格地图; ox: 视口水平平移量; oy: 视口垂直平移量; cellPixels: 单格像素跨度。
+            if (map.WaitingStations.Count() == 0 || map.PickStations.Count() == 0) return;
+
+            AdaptiveWaitingZoneTopologyPolicy policy;
+            try
+            {
+                policy = new AdaptiveWaitingZoneTopologyPolicy(map);
+            }
+            catch
+            {
+                return;
+            }
+
+            using var arrowPaint = new SKPaint
+            {
+                Color = new SKColor(230, 126, 34, 150),
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = Math.Max(1.5f, cellPixels * 0.08f),
+                StrokeCap = SKStrokeCap.Round,
+                IsAntialias = true
+            };
+
+            foreach (var st in map.WaitingStations)
+            {
+                var next = policy.GetNextFixedStepInWaitingZone(st.Position);
+                if (!next.HasValue) continue;
+
+                float startX = ox + (st.Position.X + 0.5f) * cellPixels;
+                float startY = oy + (st.Position.Y + 0.5f) * cellPixels;
+                float endX = ox + (next.Value.X + 0.5f) * cellPixels;
+                float endY = oy + (next.Value.Y + 0.5f) * cellPixels;
+
+                float dx = endX - startX;
+                float dy = endY - startY;
+                float len = (float)Math.Sqrt(dx * dx + dy * dy);
+                if (len < 1e-4f) continue;
+
+                float arrowLen = cellPixels * 0.35f;
+                float tipX = startX + (dx / len) * arrowLen;
+                float tipY = startY + (dy / len) * arrowLen;
+
+                canvas.DrawLine(startX, startY, tipX, tipY, arrowPaint);
+
+                // 绘制箭头两翼
+                float wingLen = cellPixels * 0.12f;
+                float angle = (float)Math.Atan2(dy, dx);
+                float wingAngle1 = angle + (float)(Math.PI * 0.75);
+                float wingAngle2 = angle - (float)(Math.PI * 0.75);
+
+                canvas.DrawLine(tipX, tipY, tipX + wingLen * (float)Math.Cos(wingAngle1), tipY + wingLen * (float)Math.Sin(wingAngle1), arrowPaint);
+                canvas.DrawLine(tipX, tipY, tipX + wingLen * (float)Math.Cos(wingAngle2), tipY + wingLen * (float)Math.Sin(wingAngle2), arrowPaint);
             }
         }
 
@@ -459,6 +518,19 @@ namespace WarehouseGridSimulation.Skia.Rendering
                 canvas.DrawPath(_arrowPath, _arrowPaint);
                 float centerRadius = Math.Max(2f, bodyWidth * 0.16f);
                 canvas.DrawCircle(0f, 0f, centerRadius, _centerPaint);
+
+                if (r.HasCargo)
+                {
+                    float cargoHalf = bodyWidth * 0.28f;
+                    var cargoRect = new SKRect(-cargoHalf, -cargoHalf, cargoHalf, cargoHalf);
+                    using var cargoPaint = new SKPaint { Color = new SKColor(230, 140, 40), Style = SKPaintStyle.Fill, IsAntialias = true };
+                    using var cargoBorder = new SKPaint { Color = new SKColor(160, 80, 10), Style = SKPaintStyle.Stroke, StrokeWidth = 1.2f, IsAntialias = true };
+                    using var ribbonPaint = new SKPaint { Color = new SKColor(255, 230, 130), Style = SKPaintStyle.Stroke, StrokeWidth = 1f, IsAntialias = true };
+                    canvas.DrawRoundRect(cargoRect, 2f, 2f, cargoPaint);
+                    canvas.DrawRoundRect(cargoRect, 2f, 2f, cargoBorder);
+                    canvas.DrawLine(-cargoHalf, 0f, cargoHalf, 0f, ribbonPaint);
+                    canvas.DrawLine(0f, -cargoHalf, 0f, cargoHalf, ribbonPaint);
+                }
 
                 canvas.Restore();
             }

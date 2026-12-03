@@ -208,6 +208,17 @@ namespace WarehouseGridSimulation.Core.Tasks
             }
         }
 
+        public void Reset()
+        {
+            // 彻底清空任务池所有任务并清空所有工位独占锁。
+            lock (_sync)
+            {
+                _tasks.Clear();
+                _lockManager.Clear();
+                _nextTaskId = 1;
+            }
+        }
+
         private static bool IsActive(SortingTaskStatus status) =>
             status != SortingTaskStatus.Pending && status != SortingTaskStatus.Completed && status != SortingTaskStatus.Failed;
     }

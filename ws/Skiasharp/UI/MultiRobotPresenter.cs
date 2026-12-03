@@ -5,7 +5,9 @@ using System.Drawing;
 using System.Linq;
 using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Geometry;
+using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Planning;
+using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Core.Traffic;
 using WarehouseGridSimulation.Skia.UI.Presentation;
 
@@ -27,6 +29,10 @@ namespace WarehouseGridSimulation.Skia.UI
         private readonly HashSet<int> _pendingReassignRobots = new HashSet<int>();
         private readonly HashSet<int> _pendingRecoveryRobots = new HashSet<int>();
         private readonly HashSet<int> _recoveryPlanningRobots = new HashSet<int>();
+        private readonly HashSet<int> _sortingReturningRobots = new HashSet<int>();
+        private readonly Dictionary<int, GridPoint> _sortingNavigatingToWaitingTargets = new Dictionary<int, GridPoint>();
+        private WaitingZonePathRouter _waitingRouter;
+        private GridMap _cachedRouterMap;
         private IMultiAgentPathPlanner _activePlanner;
         private bool _isEndlessMode;
         private int _lastSampledMinute;
@@ -37,10 +43,12 @@ namespace WarehouseGridSimulation.Skia.UI
         private readonly Dictionary<int, int> _retryFailureCounts = new Dictionary<int, int>();
 
         public bool IsMultiNavigating { get; private set; }
+        public bool IsNavigatingPaused { get; private set; }
         public int TotalGoalsReached { get; private set; }
         public double TaskEfficiencyPerMinute { get; private set; }
         public double NavElapsedTime => _navStopwatch.Elapsed.TotalSeconds;
         public IReadOnlyList<Point> MultiTargets { get { lock (_targetsLock) return _multiTargets.ToArray(); } }
+        public SimulationMode Mode { get; set; } = SimulationMode.MultiRobot;
 
         public bool IsEndlessMode
         {
@@ -76,10 +84,15 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingReassignRobots.Clear();
                 _pendingRecoveryRobots.Clear();
                 _recoveryPlanningRobots.Clear();
+                _sortingReturningRobots.Clear();
+                _sortingNavigatingToWaitingTargets.Clear();
                 _nextRetryAllowedTime.Clear();
                 _retryFailureCounts.Clear();
             }
+            _waitingRouter = null;
+            _cachedRouterMap = null;
             IsMultiNavigating = false;
+            IsNavigatingPaused = false;
             TotalGoalsReached = 0;
             TaskEfficiencyPerMinute = 0;
             _lastSampledMinute = 0;
@@ -87,16 +100,24 @@ namespace WarehouseGridSimulation.Skia.UI
             _lastRetryTimestampSeconds = 0;
             _lastRecoveryRetryTimestampSeconds = 0;
             _navStopwatch.Reset();
+            _app.ResumeNavigation();
             _app.ResetCollisionStatistics();
         }
 
         public void GenerateRandomRobots(int count)
         {
-            // 随机部署不重叠机群并分配对角目标。
+            // 部署机群并分配目标 (分拣模式下优先占满等待区，超出停在普通通行道；多机模式全图随机)。
             // count: 要部署的机器人数量。
             var map = _app.CurrentMap;
             if (map == null) return;
             ClearTargets();
+
+            if (Mode == SimulationMode.Sorting)
+            {
+                DeploySortingFleet(count, map);
+                return;
+            }
+
             int totalCells = map.Width * map.Height;
             count = Math.Min(count, totalCells);
             var positions = new HashSet<int>();
@@ -108,8 +129,153 @@ namespace WarehouseGridSimulation.Skia.UI
             }
             var spawns = positions.Select((position, index) => new RobotSpawn(index + 1, new GridPoint(position % map.Width, position / map.Width), (float)(_random.Next(4) * Math.PI * 0.5f))).ToList();
             _app.DeployFleet(spawns);
-            GenerateDiagonalTargets();
+            GenerateTargets();
             PublishStatus($"机群: {spawns.Count}台 | 目标: {MultiTargets.Count}个 (就绪待命)", UiStatusTone.Success);
+        }
+
+        private WaitingZonePathRouter GetWaitingRouter()
+        {
+            // 获取并缓存当前地图的等待区路径路由器。
+            var map = _app.CurrentMap;
+            if (map == null) return null;
+            if (_cachedRouterMap != map || _waitingRouter == null)
+            {
+                if (map.WaitingStations.Any() && map.PickStations.Any())
+                {
+                    try
+                    {
+                        _waitingRouter = new WaitingZonePathRouter(map);
+                        _cachedRouterMap = map;
+                    }
+                    catch
+                    {
+                        _waitingRouter = null;
+                    }
+                }
+            }
+            return _waitingRouter;
+        }
+
+        private void DeploySortingFleet(int count, GridMap map)
+        {
+            // 在分拣模式下优先将机群部署在等待区栅格，超出数量时随机停泊在普通通行道路。
+            // count: 拟部署的机器人数量；map: 当前仓储栅格地图。
+            var router = GetWaitingRouter();
+            var pickPos = router?.PickGrid ?? (map.PickStations.FirstOrDefault()?.Position ?? new GridPoint(0, 0));
+            var waitingStations = map.WaitingStations
+                .OrderBy(s => s.Position.ManhattanDistance(pickPos))
+                .ToList();
+
+            var occupiedGrids = new HashSet<GridPoint>();
+            var spawns = new List<RobotSpawn>();
+
+            // 1. 优先部署在等待区栅格内部
+            int waitDeployCount = Math.Min(count, waitingStations.Count);
+            for (int i = 0; i < waitDeployCount; i++)
+            {
+                var pt = waitingStations[i].Position;
+                occupiedGrids.Add(pt);
+                // 默认朝向正东流动
+                spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+            }
+
+            // 2. 若小车数量超出等待区总容量，其余小车随机停泊在地图中 (严格排除障碍物、上货区、卸货区与等待区)
+            if (count > waitDeployCount)
+            {
+                var prohibitedGrids = new HashSet<GridPoint>(map.Stations.Select(s => s.Position));
+                foreach (var obs in map.Obstacles) prohibitedGrids.Add(obs);
+
+                int totalCells = map.Width * map.Height;
+                int maxAttempts = 10000;
+                int attempts = 0;
+                while (spawns.Count < count && attempts < maxAttempts)
+                {
+                    attempts++;
+                    int candidate = _random.Next(totalCells);
+                    var grid = new GridPoint(candidate % map.Width, candidate / map.Width);
+                    if (!prohibitedGrids.Contains(grid) && !occupiedGrids.Contains(grid))
+                    {
+                        occupiedGrids.Add(grid);
+                        spawns.Add(new RobotSpawn(spawns.Count + 1, grid, (float)(_random.Next(4) * Math.PI * 0.5f)));
+                    }
+                }
+            }
+
+            _app.DeployFleet(spawns);
+
+            if (_app.Engine != null)
+            {
+                foreach (var r in _app.Engine.Robots)
+                {
+                    r.IsWaitingForTask = router != null && router.IsInWaitingZone(r.ConfirmedGrid);
+                    r.HasCargo = false;
+                    r.CurrentTaskId = null;
+                }
+            }
+
+            GenerateSortingTargets();
+            PublishStatus($"分拣机群: {spawns.Count}台 | 等待区就绪: {waitDeployCount}台 (就绪待命)", UiStatusTone.Success);
+        }
+
+        public void GenerateTargets()
+        {
+            // 根据当前运行模式生成多机对角目标或分拣自适应工位目标。
+            if (Mode == SimulationMode.Sorting)
+            {
+                GenerateSortingTargets();
+            }
+            else
+            {
+                GenerateDiagonalTargets();
+            }
+        }
+
+        public void GenerateSortingTargets()
+        {
+            // 为分拣机群动态分配目标：等待任务状态小车保留在当前位，外部小车分配至最近空闲等待格。
+            var map = _app.CurrentMap;
+            if (map == null) return;
+
+            EnsureSortingTasksAvailable();
+            var router = GetWaitingRouter();
+            var robots = _app.Robots;
+
+            lock (_targetsLock)
+            {
+                _multiTargets.Clear();
+                var occupiedGrids = new HashSet<GridPoint>();
+
+                for (int i = 0; i < robots.Count; i++)
+                {
+                    var r = robots[i];
+                    GridPoint target;
+
+                    if (r.IsWaitingForTask)
+                    {
+                        target = r.GridPosition;
+                        occupiedGrids.Add(target);
+                    }
+                    else if (router != null)
+                    {
+                        var bestWaiting = router.FindBestAvailableWaitingGrid(occupiedGrids);
+                        if (bestWaiting.HasValue)
+                        {
+                            target = bestWaiting.Value;
+                            occupiedGrids.Add(target);
+                        }
+                        else
+                        {
+                            target = router.EntryGrid;
+                        }
+                    }
+                    else
+                    {
+                        target = r.GridPosition;
+                    }
+
+                    _multiTargets.Add(new Point(target.X, target.Y));
+                }
+            }
         }
 
         public void GenerateDiagonalTargets()
@@ -135,6 +301,14 @@ namespace WarehouseGridSimulation.Skia.UI
             // 当机群中动态增删机器人时，同步刷新或补全对应目标点。
             var map = _app.CurrentMap;
             if (map == null) return;
+
+            if (Mode == SimulationMode.Sorting)
+            {
+                GenerateSortingTargets();
+                PublishStatus($"分拣机群: {_app.Robots.Count}台 | 目标: {MultiTargets.Count}个 (就绪待命)", UiStatusTone.Success);
+                return;
+            }
+
             lock (_targetsLock)
             {
                 var usedTargets = new HashSet<GridPoint>(_multiTargets.Select(p => new GridPoint(p.X, p.Y)));
@@ -175,17 +349,80 @@ namespace WarehouseGridSimulation.Skia.UI
             }
             _activePlanner = selectedPlanner;
             IsMultiNavigating = true;
+            IsNavigatingPaused = false;
             _lastSampledMinute = 0;
             _lastCompletedCountAtMinute = 0;
             TaskEfficiencyPerMinute = 0;
             _navStopwatch.Restart();
+            _app.ResumeNavigation();
             PublishStatus($"调度中: 采用 {selectedPlanner.Id} {(IsEndlessMode ? "无尽模式持续协同巡航" : "协同行进")} ({result.ElapsedMilliseconds}ms)", UiStatusTone.Info);
+        }
+
+        public void HandleStartSortingNavigation(IMultiAgentPathPlanner planner, MultiAgentPlanOptions options)
+        {
+            // 启动分拣机群流水线调度与自适应工位出站推进。
+            // planner: 选定的协同规划器; options: 规划参数。
+            if (_app.Robots.Count == 0)
+            {
+                _notifications.Show(new UiNotification("请先部署分拣机群！", "提示", UiNotificationSeverity.Information));
+                return;
+            }
+
+            var map = _app.CurrentMap;
+            if (map == null || !map.PickStations.Any() || !map.WaitingStations.Any())
+            {
+                _notifications.Show(new UiNotification("当前地图未配置上货区或等待区，无法启动分拣！", "提示", UiNotificationSeverity.Warning));
+                return;
+            }
+
+            var router = GetWaitingRouter();
+            if (router == null)
+            {
+                _notifications.Show(new UiNotification("无法构建当前地图的等待区路径路由器！", "错误", UiNotificationSeverity.Warning));
+                return;
+            }
+
+            var selectedPlanner = planner ?? MultiAgentPlannerRegistry.Default;
+            _activePlanner = selectedPlanner;
+
+            EnsureSortingTasksAvailable();
+
+            IsMultiNavigating = true;
+            IsNavigatingPaused = false;
+            _lastSampledMinute = 0;
+            _lastCompletedCountAtMinute = 0;
+            TaskEfficiencyPerMinute = 0;
+            _navStopwatch.Restart();
+            _app.ResumeNavigation();
+
+            PublishStatus($"分拣调度已启动: 采用预计算固定路径流水线推进 (算法: {selectedPlanner.Name})", UiStatusTone.Success);
+        }
+
+        public void PauseNavigation()
+        {
+            // 暂停导航任务中所有机器人运动并平滑减速停稳，不清除任何路径或预约资源。
+            if (!IsMultiNavigating || IsNavigatingPaused) return;
+            IsNavigatingPaused = true;
+            _navStopwatch.Stop();
+            _app.PauseNavigation();
+            PublishStatus("分拣调度已暂停 (按原规划路线保持就绪)", UiStatusTone.Warning);
+        }
+
+        public void ResumeNavigation()
+        {
+            // 恢复所有机器人按原规划路线继续行进。
+            if (!IsMultiNavigating || !IsNavigatingPaused) return;
+            IsNavigatingPaused = false;
+            _navStopwatch.Start();
+            _app.ResumeNavigation();
+            PublishStatus("分拣调度已恢复: 继续按原规划路线行进...", UiStatusTone.Info);
         }
 
         public void HandleStopMultiNavigation()
         {
             // 停止当前多机导航并暂停物理推进。
             IsMultiNavigating = false;
+            IsNavigatingPaused = false;
             _navStopwatch.Stop();
             _app.StopMultiRobotNavigation();
             PublishStatus($"多机调度已停止 (耗时 {_navStopwatch.Elapsed.TotalSeconds:F1}s)", UiStatusTone.Warning);
@@ -222,7 +459,164 @@ namespace WarehouseGridSimulation.Skia.UI
         {
             // 根据当前快照刷新多机运行统计与完成状态。
             if (!IsMultiNavigating || _app.Robots.Count == 0) return;
+            if (IsNavigatingPaused)
+            {
+                PublishStatus("分拣调度已暂停 (按原规划路线保持就绪)", UiStatusTone.Warning);
+                return;
+            }
+
+            if (Mode == SimulationMode.Sorting && _app.Engine != null)
+            {
+                EnsureSortingTasksAvailable();
+                float dt = _app.Engine.Config.FixedDeltaTime;
+                double now = _app.Engine.SimulationTime;
+                var map = _app.CurrentMap;
+                var router = GetWaitingRouter();
+                var pickStation = map?.PickStations.FirstOrDefault();
+
+                // 1. 推进工位作业与停留计时 (2.0s 装货 / 2.0s 卸货)
+                foreach (var robot in _app.Engine.Robots)
+                {
+                    _app.SortingTaskManager.TickStationDwell(dt, robot, now);
+                    _app.SortingTaskManager.CheckStationExitAndReleaseLock(robot);
+
+                    var currentTask = _app.SortingTaskManager.GetSnapshots()
+                        .FirstOrDefault(s => s.AssignedRobotId == robot.Id && s.Status != SortingTaskStatus.Failed);
+
+                    if (currentTask != null)
+                    {
+                        // 状态机双保险：若小车物理已到工位栅格且停稳，但任务状态尚未推进至作业状态，则保底推进
+                        if (currentTask.Status == SortingTaskStatus.MovingToPick &&
+                            robot.ConfirmedGrid == currentTask.PickPosition &&
+                            robot.LinearVelocity <= 0.01f)
+                        {
+                            _app.SortingTaskManager.Advance(currentTask.TaskId, SortingTaskStatus.Loading, now);
+                        }
+                        else if (currentTask.Status == SortingTaskStatus.MovingToDrop &&
+                                 robot.ConfirmedGrid == currentTask.DropPosition &&
+                                 robot.LinearVelocity <= 0.01f)
+                        {
+                            _app.SortingTaskManager.Advance(currentTask.TaskId, SortingTaskStatus.Unloading, now);
+                        }
+
+                        // 装货满 2 秒完成：立即规划前往该任务指定的卸货工位
+                        if (currentTask.Status == SortingTaskStatus.MovingToDrop && robot.HasCargo)
+                        {
+                            if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
+                            {
+                                _app.StartMultiRobotNavigationForRobot(robot.Id, currentTask.DropPosition, _activePlanner ?? MultiAgentPlannerRegistry.Default, _app.Status.EngineGeneration);
+                            }
+                        }
+                        // 卸货满 2 秒完成：清理任务关联
+                        else if (currentTask.Status == SortingTaskStatus.Completed && !robot.HasCargo)
+                        {
+                            robot.CurrentTaskId = null;
+                        }
+                    }
+                }
+
+                if (router != null && pickStation != null)
+                {
+                    // 2. 针对空载、空闲且尚未处于“等待任务”状态的小车：导航至等待区中距离上货口最近的空闲等待格
+                    var idleExternalRobots = _app.Engine.Robots
+                        .Where(r => !r.HasCargo && r.CurrentTaskId == null && !r.IsWaitingForTask)
+                        .ToList();
+
+                    var occupiedWaitingGrids = _app.Engine.Robots
+                        .Select(r => r.ConfirmedGrid)
+                        .Concat(_sortingNavigatingToWaitingTargets.Values)
+                        .Where(g => router.IsInWaitingZone(g))
+                        .Distinct()
+                        .ToList();
+
+                    foreach (var robot in idleExternalRobots)
+                    {
+                        if (router.IsInWaitingZone(robot.ConfirmedGrid) && robot.LinearVelocity <= 0.01f)
+                        {
+                            robot.IsWaitingForTask = true;
+                            _sortingNavigatingToWaitingTargets.Remove(robot.Id);
+                            continue;
+                        }
+
+                        if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
+                        {
+                            var bestGrid = router.FindBestWaitingGridForReturn(occupiedWaitingGrids) ?? router.FindBestAvailableWaitingGrid(occupiedWaitingGrids);
+                            if (bestGrid.HasValue)
+                            {
+                                _sortingNavigatingToWaitingTargets[robot.Id] = bestGrid.Value;
+                                occupiedWaitingGrids.Add(bestGrid.Value);
+                                _app.StartMultiRobotNavigationForRobot(
+                                    robot.Id,
+                                    bestGrid.Value,
+                                    _activePlanner ?? MultiAgentPlannerRegistry.Default,
+                                    _app.Status.EngineGeneration,
+                                    customBlocked: pt => router.IsOutboundCorridor(pt));
+                            }
+                        }
+                    }
+
+                    // 3. 任务发放给距离上货口最近（曼哈顿距离）的处于“等待任务”状态的小车；若距离相等则严格按小车编号升序仲裁
+                    if (!_app.SortingTaskManager.LockManager.IsStationLocked(pickStation.Id))
+                    {
+                        var candidateRobots = _app.Engine.Robots
+                            .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null && router.IsInWaitingZone(r.ConfirmedGrid))
+                            .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pickStation.Position))
+                            .ThenBy(r => r.Id)
+                            .ToList();
+
+                        if (candidateRobots.Count > 0)
+                        {
+                            var candidateRobot = candidateRobots.First();
+                            var newTask = _app.SortingTaskManager.TryAssignNext(candidateRobot.Id, now);
+                            if (newTask != null && _app.SortingTaskManager.LockManager.TryAcquireLock(pickStation.Id, candidateRobot.Id))
+                            {
+                                _app.SortingTaskManager.Advance(newTask.TaskId, SortingTaskStatus.MovingToPick, now);
+                                candidateRobot.IsWaitingForTask = false;
+                                candidateRobot.CurrentTaskId = newTask.TaskId;
+
+                                // 按地图导入期预计算的固定 A* 路径直接前往上货口，并直接赋予直达工位的全额初始授权
+                                var fixedPath = router.GetPrecomputedPathToPick(candidateRobot.ConfirmedGrid);
+                                _app.Engine.LoadRobotPathWithCentering(candidateRobot.Id, fixedPath, fixedPath.Count - 1);
+                            }
+                        }
+                    }
+
+                    // 4. 等待区内部小车梯次前移补位（若前方格子已空出且解锁，按预计算路径向前前进一步）
+                    var waitingRobots = _app.Engine.Robots
+                        .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null && router.IsInWaitingZone(r.ConfirmedGrid))
+                        .Where(r => !r.Controller.HasPath || r.Controller.IsPathCompleted)
+                        .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pickStation.Position))
+                        .ThenBy(r => r.Id)
+                        .ToList();
+
+                    var currentOccupiedGrids = new HashSet<GridPoint>(_app.Engine.Robots.Select(r => r.ConfirmedGrid));
+                    var claimedNextGrids = new HashSet<GridPoint>();
+
+                    foreach (var wRobot in waitingRobots)
+                    {
+                        var pathToPick = router.GetPrecomputedPathToPick(wRobot.ConfirmedGrid);
+                        if (pathToPick != null && pathToPick.Count > 1)
+                        {
+                            var nextGrid = pathToPick[1];
+                            if (router.IsInWaitingZone(nextGrid) && !currentOccupiedGrids.Contains(nextGrid) && claimedNextGrids.Add(nextGrid))
+                            {
+                                currentOccupiedGrids.Remove(wRobot.ConfirmedGrid);
+                                currentOccupiedGrids.Add(nextGrid);
+                                _app.Engine.LoadRobotPathWithCentering(wRobot.Id, new List<GridPoint> { wRobot.ConfirmedGrid, nextGrid }, 1);
+                            }
+                        }
+                    }
+                }
+
+                SyncSortingDynamicTargets(router);
+            }
+
             UpdateTaskEfficiency();
+            if (Mode == SimulationMode.Sorting)
+            {
+                // 分拣模式由任务池持续驱动流水作业，不按固定目标到达而终止
+                return;
+            }
             if (IsEndlessMode)
             {
                 QueueRecoveryForStoppedRobots();
@@ -235,6 +629,7 @@ namespace WarehouseGridSimulation.Skia.UI
             }
             if (GetCompletedTasksCount() < Math.Min(_app.Robots.Count, MultiTargets.Count)) return;
             IsMultiNavigating = false;
+            IsNavigatingPaused = false;
             _navStopwatch.Stop();
             PublishStatus($"全部机群已到达专属目标点！(耗时 {_navStopwatch.Elapsed.TotalSeconds:F1}s)", UiStatusTone.Success);
         }
@@ -333,11 +728,76 @@ namespace WarehouseGridSimulation.Skia.UI
             return -1;
         }
 
+        private void EnsureSortingTasksAvailable()
+        {
+            // 在分拣模式运行期间自动为机群按需补充待处理任务。
+            var map = _app.CurrentMap;
+            if (map == null) return;
+            var picks = map.PickStations.ToList();
+            var drops = map.DropStations.ToList();
+            if (picks.Count == 0 || drops.Count == 0) return;
+
+            var snapshots = _app.SortingTaskManager.GetSnapshots();
+            int pendingCount = snapshots.Count(s => s.Status == SortingTaskStatus.Pending);
+            int targetPending = Math.Max(5, _app.Robots.Count);
+            double now = _app.Engine?.SimulationTime ?? 0.0;
+            while (pendingCount < targetPending)
+            {
+                var pick = picks[_random.Next(picks.Count)];
+                var drop = drops[_random.Next(drops.Count)];
+                var cargo = (CargoType)_random.Next(0, 5);
+                string code = $"SKU-{(char)('A' + _random.Next(0, 26))}-{_random.Next(100, 999)}";
+                _app.SortingTaskManager.Enqueue(pick, drop, cargo, code, 1, now);
+                pendingCount++;
+            }
+        }
+
         private void OnRobotDestinationReached(RobotDestinationReachedEvent reached)
         {
-            // 在无尽模式下为到达终点的机器人规划下一段目标。
+            // 在无尽模式或分拣模式下为到达终点的机器人规划下一段目标。
             // reached: 应用层发布的机器人到站事件。
-            if (!IsMultiNavigating || !IsEndlessMode || reached.EngineGeneration != _app.Status.EngineGeneration) return;
+            if (!IsMultiNavigating || reached.EngineGeneration != _app.Status.EngineGeneration) return;
+
+            if (Mode == SimulationMode.Sorting)
+            {
+                var simRobot = _app.Engine?.GetRobot(reached.RobotId);
+                var activeTask = _app.SortingTaskManager.GetSnapshots()
+                    .FirstOrDefault(s => s.AssignedRobotId == reached.RobotId &&
+                                         s.Status != SortingTaskStatus.Completed &&
+                                         s.Status != SortingTaskStatus.Failed);
+
+                if (activeTask != null)
+                {
+                    // 到达上货区：切入 Loading 状态，原地停稳装货 2.0 秒，暂不派发新路径
+                    if (activeTask.Status == SortingTaskStatus.MovingToPick && reached.ReachedGrid == activeTask.PickPosition)
+                    {
+                        _app.SortingTaskManager.Advance(activeTask.TaskId, SortingTaskStatus.Loading, _app.Engine?.SimulationTime ?? 0.0);
+                        return;
+                    }
+                    // 到达卸货区：切入 Unloading 状态，原地停稳卸货 2.0 秒，暂不派发新路径
+                    if (activeTask.Status == SortingTaskStatus.MovingToDrop && reached.ReachedGrid == activeTask.DropPosition)
+                    {
+                        _app.SortingTaskManager.Advance(activeTask.TaskId, SortingTaskStatus.Unloading, _app.Engine?.SimulationTime ?? 0.0);
+                        return;
+                    }
+                }
+
+                var router = GetWaitingRouter();
+                if (router != null && router.IsInWaitingZone(reached.ReachedGrid))
+                {
+                    if (simRobot != null && !simRobot.HasCargo && simRobot.CurrentTaskId == null)
+                    {
+                        simRobot.IsWaitingForTask = true;
+                        _sortingNavigatingToWaitingTargets.Remove(reached.RobotId);
+                        return;
+                    }
+                }
+
+                return;
+            }
+
+            if (!IsEndlessMode) return;
+
             lock (_targetsLock)
             {
                 if (_reassigningRobots.Contains(reached.RobotId)) return;
@@ -358,9 +818,19 @@ namespace WarehouseGridSimulation.Skia.UI
                 lock (_targetsLock) _reassigningRobots.Remove(robotId);
                 return;
             }
-            var usedTargets = new HashSet<GridPoint>(MultiTargets.Select(target => new GridPoint(target.X, target.Y)));
-            usedTargets.Remove(currentGrid);
-            var goal = FindDiagonalTarget(currentGrid, usedTargets, _app.CurrentMap);
+
+            GridPoint goal;
+            if (Mode == SimulationMode.Sorting)
+            {
+                goal = DetermineSortingNextTarget(robotId, currentGrid);
+            }
+            else
+            {
+                var usedTargets = new HashSet<GridPoint>(MultiTargets.Select(target => new GridPoint(target.X, target.Y)));
+                usedTargets.Remove(currentGrid);
+                goal = FindDiagonalTarget(currentGrid, usedTargets, _app.CurrentMap);
+            }
+
             if (_app.StartMultiRobotNavigationForRobot(robotId, goal, _activePlanner ?? MultiAgentPlannerRegistry.Default, _app.Status.EngineGeneration))
             {
                 lock (_targetsLock) _pendingReassignRobots.Remove(robotId);
@@ -371,6 +841,48 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingReassignRobots.Add(robotId);
                 _reassigningRobots.Remove(robotId);
             }
+        }
+
+        private GridPoint DetermineSortingNextTarget(int robotId, GridPoint currentGrid)
+        {
+            // 纯动态读取地图站点与自适应拓扑规则以确定分拣小车下一个流转目标。
+            // robotId: 到达目标的机器人编号；currentGrid: 机器人当前所在的栅格。
+            var map = _app.CurrentMap;
+            if (map == null) return currentGrid;
+
+            AdaptiveWaitingZoneTopologyPolicy policy = null;
+            if (map.WaitingStations.Any() && map.PickStations.Any())
+            {
+                try { policy = new AdaptiveWaitingZoneTopologyPolicy(map); } catch { }
+            }
+
+            var simRobot = _app.Engine?.GetRobot(robotId);
+            bool hasCargo = simRobot?.HasCargo ?? false;
+
+            // 1. 获取小车当前承载的活动分拣任务
+            var activeTask = _app.SortingTaskManager.GetSnapshots()
+                .FirstOrDefault(s => s.AssignedRobotId == robotId &&
+                                     s.Status != SortingTaskStatus.Completed &&
+                                     s.Status != SortingTaskStatus.Failed);
+
+            if (activeTask != null)
+            {
+                if (hasCargo)
+                {
+                    // 已装货：目标动态为该任务指定的卸货工位
+                    return activeTask.DropPosition;
+                }
+
+                if (activeTask.Status == SortingTaskStatus.Loading)
+                {
+                    return activeTask.DropPosition;
+                }
+
+                return activeTask.PickPosition;
+            }
+
+            // 无活动任务的小车原地待命，等待明确的调度指令，严禁自行乱走
+            return currentGrid;
         }
 
         private void OnRobotPathPlanningCompleted(RobotPathPlanningCompletedEvent completed)
@@ -502,6 +1014,64 @@ namespace WarehouseGridSimulation.Skia.UI
             // 向抽象多机视图发布状态文本。
             // text: 状态文本；tone: 状态色调语义。
             _view.ShowStatus(new UiStatus(text, tone));
+        }
+
+        private void SyncSortingDynamicTargets(WaitingZonePathRouter router)
+        {
+            // 实时动态同步分拣机群各小车的当前真实目标到 MultiTargets 列表。
+            // router: 等待区固定路径路由器。
+            var map = _app.CurrentMap;
+            if (map == null) return;
+            var robots = _app.Robots;
+
+            lock (_targetsLock)
+            {
+                while (_multiTargets.Count < robots.Count)
+                {
+                    _multiTargets.Add(new Point(0, 0));
+                }
+
+                for (int i = 0; i < robots.Count; i++)
+                {
+                    var r = robots[i];
+                    GridPoint target = r.GridPosition;
+
+                    var task = _app.SortingTaskManager.GetSnapshots()
+                        .FirstOrDefault(s => s.AssignedRobotId == r.Id &&
+                                             s.Status != SortingTaskStatus.Completed &&
+                                             s.Status != SortingTaskStatus.Failed);
+
+                    if (task != null)
+                    {
+                        if (r.HasCargo || task.Status == SortingTaskStatus.MovingToDrop || task.Status == SortingTaskStatus.Unloading)
+                        {
+                            target = task.DropPosition;
+                        }
+                        else
+                        {
+                            target = task.PickPosition;
+                        }
+                    }
+                    else if (_sortingNavigatingToWaitingTargets.TryGetValue(r.Id, out var waitGrid))
+                    {
+                        target = waitGrid;
+                    }
+                    else if (r.IsWaitingForTask)
+                    {
+                        target = r.GridPosition;
+                    }
+                    else if (r.TargetGrid.HasValue)
+                    {
+                        target = r.TargetGrid.Value;
+                    }
+                    else if (router != null)
+                    {
+                        target = router.EntryGrid;
+                    }
+
+                    _multiTargets[i] = new Point(target.X, target.Y);
+                }
+            }
         }
     }
 }

@@ -18,6 +18,7 @@ namespace WarehouseGridSimulation.Core.Robots
         public RobotMotionState MotionState { get; private set; }
 
         public bool HasCargo { get; set; }
+        public bool IsWaitingForTask { get; set; } = false;
         public int? CurrentTaskId { get; set; }
         public bool HasCollided { get; set; } = false;
         public float BatteryPercentage { get; set; } = 100f;
@@ -249,6 +250,7 @@ namespace WarehouseGridSimulation.Core.Robots
             LinearVelocity = 0f;
             AngularVelocity = 0f;
             HasCollided = false;
+            IsWaitingForTask = false;
             ActiveCommand = RobotCommand.Stop;
             MotionState = RobotMotionState.Stopped;
         }

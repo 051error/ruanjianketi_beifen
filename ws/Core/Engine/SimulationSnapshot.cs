@@ -20,6 +20,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public float AngularVelocity { get; init; }
         public RobotMotionState MotionState { get; init; }
         public bool HasCargo { get; init; }
+        public bool IsWaitingForTask { get; init; }
         public int? CurrentTaskId { get; init; }
         public bool HasCollided { get; init; }
         public IReadOnlyList<GridPoint> CurrentPath { get; init; }

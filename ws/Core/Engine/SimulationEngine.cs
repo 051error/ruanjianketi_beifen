@@ -246,6 +246,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // robots: 待注入的仿真机器人集合。
             lock (_stateLock)
             {
+                IsNavigationPaused = false;
                 RobotManager.SetRobots(robots, ReservationManager, TrafficCoordinator);
                 CollisionDetector.Reset();
                 _recentCollisions.Clear();
@@ -302,6 +303,52 @@ namespace WarehouseGridSimulation.Core.Engine
             }
         }
 
+        public bool IsNavigationPaused { get; private set; }
+
+        public void PauseNavigation()
+        {
+            // 暂停导航任务中所有机器人的运动：下发 0 距离或 0 角度制动信号 (以最大减速度减速)，不清除任何路径或预约资源。
+            lock (_stateLock)
+            {
+                IsNavigationPaused = true;
+                foreach (var robot in Robots)
+                {
+                    if (RobotManager.ManualOverrideRobotIds.Contains(robot.Id)) continue;
+                    var stopCmd = (robot.MotionState is RobotMotionState.TurningLeft or RobotMotionState.TurningRight)
+                        ? RobotCommand.Rotate(0f)
+                        : RobotCommand.Move(0f);
+                    robot.ExecuteCommand(stopCmd);
+                }
+                if (!IsRunning)
+                {
+                    Start();
+                }
+                else if (IsPaused)
+                {
+                    Resume();
+                }
+                PublishSnapshot();
+            }
+        }
+
+        public void ResumeNavigation()
+        {
+            // 恢复所有机器人按原规划路径继续行进。
+            lock (_stateLock)
+            {
+                IsNavigationPaused = false;
+                if (!IsRunning)
+                {
+                    Start();
+                }
+                else if (IsPaused)
+                {
+                    Resume();
+                }
+                PublishSnapshot();
+            }
+        }
+
         public void Reset(GridMap newMap = null)
         {
             // 将整个仿真引擎状态、时间、日志与机群重置复位。
@@ -312,6 +359,7 @@ namespace WarehouseGridSimulation.Core.Engine
             {
                 IsRunning = false;
                 IsPaused = false;
+                IsNavigationPaused = false;
                 Tick = 0;
                 SimulationTime = 0f;
                 _eventLogs.Clear();
@@ -508,20 +556,23 @@ namespace WarehouseGridSimulation.Core.Engine
                 });
 
             // 步骤 4：处理交通预约授权
-            TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt);
-
-            // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
-            TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
-
-            // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解 (后台线程环境自适应降频为 1.0 秒以释放算力，单步测试环境自适应 0.2 秒以灵敏响应)
-            float deadlockInterval = Config.DeadlockCheckIntervalSeconds ?? (Config.EnableBackgroundWorker ? 1.0f : 0.2f);
-            if (Robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= deadlockInterval || _lastDeadlockCheckTime <= 0f))
+            if (!IsNavigationPaused)
             {
-                _lastDeadlockCheckTime = SimulationTime;
-                LatestDeadlockReport = DeadlockManager.Diagnose(Robots, ReservationManager, Map, SimulationTime, id => GetMotionController(id));
-                if (Config.AutoReplanningOnDeadlock && DeadlockResolver != null)
+                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt);
+
+                // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
+                TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
+
+                // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解 (后台线程环境自适应降频为 1.0 秒以释放算力，单步测试环境自适应 0.2 秒以灵敏响应)
+                float deadlockInterval = Config.DeadlockCheckIntervalSeconds ?? (Config.EnableBackgroundWorker ? 1.0f : 0.2f);
+                if (Robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= deadlockInterval || _lastDeadlockCheckTime <= 0f))
                 {
-                    DeadlockResolver.TryResolve(LatestDeadlockReport, this);
+                    _lastDeadlockCheckTime = SimulationTime;
+                    LatestDeadlockReport = DeadlockManager.Diagnose(Robots, ReservationManager, Map, SimulationTime, id => GetMotionController(id));
+                    if (Config.AutoReplanningOnDeadlock && DeadlockResolver != null)
+                    {
+                        DeadlockResolver.TryResolve(LatestDeadlockReport, this);
+                    }
                 }
             }
 
@@ -531,8 +582,18 @@ namespace WarehouseGridSimulation.Core.Engine
                 if (RobotManager.ManualOverrideRobotIds.Contains(robot.Id)) continue;
                 if (robot.Controller.HasPath && !robot.Controller.IsPathCompleted)
                 {
-                    var cmd = robot.ComputeNextMotionCommand(cellSize, dt);
-                    robot.ExecuteCommand(cmd);
+                    if (IsNavigationPaused)
+                    {
+                        var stopCmd = (robot.MotionState is RobotMotionState.TurningLeft or RobotMotionState.TurningRight)
+                            ? RobotCommand.Rotate(0f)
+                            : RobotCommand.Move(0f);
+                        robot.ExecuteCommand(stopCmd);
+                    }
+                    else
+                    {
+                        var cmd = robot.ComputeNextMotionCommand(cellSize, dt);
+                        robot.ExecuteCommand(cmd);
+                    }
                 }
             }
 
@@ -540,6 +601,14 @@ namespace WarehouseGridSimulation.Core.Engine
             foreach (var robot in Robots)
             {
                 robot.Step(dt, cellSize);
+            }
+
+            if (IsNavigationPaused && Config.EnableBackgroundWorker && Robots.All(r => r.LinearVelocity <= 0.001f && Math.Abs(r.AngularVelocity) <= 0.01f))
+            {
+                if (!IsPaused && IsRunning)
+                {
+                    Pause();
+                }
             }
 
             // 步骤 7：独立碰撞检测与局部急停隔离 (保持引擎调度简洁明了)

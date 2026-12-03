@@ -51,6 +51,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     AngularVelocity = r.AngularVelocity,
                     MotionState = r.MotionState,
                     HasCargo = r.HasCargo,
+                    IsWaitingForTask = r.IsWaitingForTask,
                     CurrentTaskId = r.CurrentTaskId,
                     HasCollided = r.HasCollided,
                     CurrentPath = mc?.CurrentPath?.ToList() ?? new List<GridPoint>(),

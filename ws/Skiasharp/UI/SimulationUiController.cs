@@ -5,6 +5,7 @@ using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Skia.Rendering;
 using WarehouseGridSimulation.Skia.UI.Presentation;
 
@@ -31,10 +32,13 @@ namespace WarehouseGridSimulation.Skia.UI
         public Point? SelectedTarget => _singleRobotPresenter.SelectedTarget;
         public IReadOnlyList<Point> MultiTargets => _multiRobotPresenter.MultiTargets;
         public double MultiNavigationElapsedSeconds => _multiRobotPresenter.NavElapsedTime;
+        public bool IsMultiNavigating => _multiRobotPresenter.IsMultiNavigating;
+        public bool IsNavigationPaused => _multiRobotPresenter.IsNavigatingPaused;
         public int CompletedTaskCount => _multiRobotPresenter.GetCompletedTasksCount();
         public double TaskEfficiencyPerMinute => _multiRobotPresenter.TaskEfficiencyPerMinute;
         public bool IsEngineRunning => _app.Status.IsRunning;
         public bool IsEnginePaused => _app.Status.IsPaused;
+        public ISortingTaskManager SortingTaskManager => _app.SortingTaskManager;
 
         public SimulationUiController(SimulationApp app, ISingleRobotView singleRobotView, IMultiRobotView multiRobotView, IUserNotificationSink notifications)
         {
@@ -56,6 +60,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 切换运行模式并应用对应的初始状态。
             // mode: 要进入的运行模式；defaultRobotCount: 初次进入多机或分拣模式时的默认数量。
             CurrentMode = mode;
+            _multiRobotPresenter.Mode = mode;
             if (mode == SimulationMode.SingleRobot)
             {
                 ExitManualOverride();
@@ -66,7 +71,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 _singleRobotPresenter.ResetTarget();
                 return;
             }
-            if (_app.Robots.Count <= 1)
+            if (mode == SimulationMode.Sorting || _app.Robots.Count <= 1)
             {
                 _multiRobotPresenter.GenerateRandomRobots(defaultRobotCount);
             }
@@ -116,7 +121,10 @@ namespace WarehouseGridSimulation.Skia.UI
         public void SetEndlessMode(bool enabled) => _multiRobotPresenter.IsEndlessMode = enabled;
 
         public void StartMultiNavigation(IMultiAgentPathPlanner planner, MultiAgentPlanOptions options) => _multiRobotPresenter.HandleStartMultiNavigation(planner, options);
+        public void StartSortingNavigation(IMultiAgentPathPlanner planner, MultiAgentPlanOptions options) => _multiRobotPresenter.HandleStartSortingNavigation(planner, options);
         public void StopMultiNavigation() => _multiRobotPresenter.HandleStopMultiNavigation();
+        public void PauseMultiNavigation() => _multiRobotPresenter.PauseNavigation();
+        public void ResumeMultiNavigation() => _multiRobotPresenter.ResumeNavigation();
         public void SelectSingleRobotAlgorithm(IPathPlanner planner) => _singleRobotPresenter.SelectPlanner(planner);
         public void SetSelectedTarget(Point target) => _singleRobotPresenter.OnGridClicked(target);
         public void StartSingleNavigation() => _singleRobotPresenter.HandleStartNavigation();
@@ -127,6 +135,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 加载新地图并清除旧仿真会话关联的界面状态。
             // json：待加载地图的 JSON 文本。
             _app.LoadMapFromJson(json);
+            _app.SortingTaskManager.Reset();
             _isManualForwardActive = false;
             _isManualTurnLeftActive = false;
             _isManualTurnRightActive = false;

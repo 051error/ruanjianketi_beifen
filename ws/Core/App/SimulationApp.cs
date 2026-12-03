@@ -7,6 +7,7 @@ using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
+using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Core.Traffic;
 
 namespace WarehouseGridSimulation.Core.App
@@ -24,6 +25,7 @@ namespace WarehouseGridSimulation.Core.App
 
         public SimulationSessionManager SessionManager { get; } = new SimulationSessionManager();
         public FleetCoordinationService CoordinationService { get; } = new FleetCoordinationService();
+        public ISortingTaskManager SortingTaskManager { get; } = new SortingTaskManager();
 
         public SimulationEngine Engine => _engine;
         public GridMap CurrentMap => _engine?.Map;
@@ -305,6 +307,20 @@ namespace WarehouseGridSimulation.Core.App
             return CoordinationService.StartMultiRobotNavigation(targets, planner, options, _engine, CurrentMap);
         }
 
+        public bool IsNavigationPaused => _engine?.IsNavigationPaused ?? false;
+
+        public void PauseNavigation()
+        {
+            // 暂停导航任务中所有机器人运动并平滑减速停稳，不清除任何路径或预约资源。
+            _engine?.PauseNavigation();
+        }
+
+        public void ResumeNavigation()
+        {
+            // 恢复所有机器人按原规划路径继续行进。
+            _engine?.ResumeNavigation();
+        }
+
         public void StopMultiRobotNavigation()
         {
             // 暂停当前多机导航的物理推进。
@@ -318,10 +334,10 @@ namespace WarehouseGridSimulation.Core.App
             return CoordinationService.QueueRobotPath(robotId, path, expectedGeneration, expectedPathSessionVersion, _engine, _engineGeneration, onApplied);
         }
 
-        public bool StartMultiRobotNavigationForRobot(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration)
+        public bool StartMultiRobotNavigationForRobot(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration, Func<GridPoint, bool> customBlocked = null)
         {
             // 在后台规划指定机器人的无尽模式后续航段。
-            // robotId: 目标机器人编号；target: 下一个目标栅格；planner: 选用的多智能体规划器；expectedGeneration: 规划请求所属的引擎代次。
+            // robotId: 目标机器人编号；target: 下一个目标栅格；planner: 选用的多智能体规划器；expectedGeneration: 规划请求所属的引擎代次; customBlocked: 可选的自定义禁行过滤器。
             return CoordinationService.StartMultiRobotNavigationForRobot(
                 robotId,
                 target,
@@ -330,7 +346,8 @@ namespace WarehouseGridSimulation.Core.App
                 _engine,
                 _engineGeneration,
                 CurrentMap,
-                evt => RobotPathPlanningCompleted?.Invoke(evt));
+                evt => RobotPathPlanningCompleted?.Invoke(evt),
+                customBlocked);
         }
 
         public bool RequestRecoveryPathToTarget(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration)

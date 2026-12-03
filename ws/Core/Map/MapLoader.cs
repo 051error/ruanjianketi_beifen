@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using WarehouseGridSimulation.Core.Geometry;
 
@@ -147,6 +148,36 @@ namespace WarehouseGridSimulation.Core.Map
 
             string json = File.ReadAllText(filePath);
             return LoadFromJson(json);
+        }
+
+        /// <summary>
+        /// 将地图数据校验后序列化为 JSON 文本。
+        /// </summary>
+        /// <param name="data">待保存的地图数据。</param>
+        public static string SaveToJson(MapData data)
+        {
+            if (!Validate(data, out var errors))
+            {
+                throw new InvalidOperationException($"地图数据校验失败，无法保存:\n - " + string.Join("\n - ", errors));
+            }
+
+            return JsonSerializer.Serialize(data, JsonOptions);
+        }
+
+        /// <summary>
+        /// 将地图数据以 UTF-8（无 BOM）写入指定文件，目录不存在时自动创建。
+        /// </summary>
+        /// <param name="data">待保存的地图数据。</param>
+        /// <param name="filePath">目标 JSON 文件路径。</param>
+        public static void SaveToFile(MapData data, string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("文件路径为空", nameof(filePath));
+
+            string json = SaveToJson(data);
+            string directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            File.WriteAllText(filePath, json, new UTF8Encoding(false));
         }
 
         /// <summary>

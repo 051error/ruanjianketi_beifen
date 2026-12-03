@@ -7,3 +7,4 @@ obj/
 *.suo
 .vs/
 *.DotSettings.user
+ws/MapEditor/publish/
