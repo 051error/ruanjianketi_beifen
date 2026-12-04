@@ -42,6 +42,7 @@ namespace WarehouseGridSimulation.Skia.UI
         private double _lastRecoveryRetryTimestampSeconds;
         private readonly Dictionary<int, double> _nextRetryAllowedTime = new Dictionary<int, double>();
         private readonly Dictionary<int, int> _retryFailureCounts = new Dictionary<int, int>();
+        private readonly Dictionary<int, double> _waitingReturnPlanningCooldownUntil = new Dictionary<int, double>();
         private string _lastSortingDispatchDiagnostic;
         private double? _lastSortingSimulationTime;
 
@@ -90,6 +91,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 _sortingReturningRobots.Clear();
                 _pendingWaitingPlanningRobots.Clear();
                 _sortingNavigatingToWaitingTargets.Clear();
+                _waitingReturnPlanningCooldownUntil.Clear();
                 _nextRetryAllowedTime.Clear();
                 _retryFailureCounts.Clear();
             }
@@ -472,6 +474,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingRecoveryRobots.Remove(robotId);
                 _recoveryPlanningRobots.Remove(robotId);
                 _pendingWaitingPlanningRobots.Remove(robotId);
+                _waitingReturnPlanningCooldownUntil.Remove(robotId);
             }
         }
 
@@ -620,9 +623,15 @@ namespace WarehouseGridSimulation.Skia.UI
                             continue;
                         }
 
+                        // 规划失败退避保护：若该小车之前规划失败处于冷却期内，暂时跳过，杜绝高频重复触发跳变
+                        if (_waitingReturnPlanningCooldownUntil.TryGetValue(robot.Id, out double cooldown) && now < cooldown)
+                        {
+                            continue;
+                        }
+
                         if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
                         {
-                            var bestGrid = router.FindBestWaitingGridForReturn(occupiedWaitingGrids) ?? router.FindBestAvailableWaitingGrid(occupiedWaitingGrids);
+                            var bestGrid = router.FindBestWaitingGridForReturn(robot.ConfirmedGrid, occupiedWaitingGrids) ?? router.FindBestAvailableWaitingGrid(occupiedWaitingGrids);
                             if (bestGrid.HasValue)
                             {
                                 var targetGrid = bestGrid.Value;
@@ -865,6 +874,7 @@ namespace WarehouseGridSimulation.Skia.UI
                         simRobot.IsWaitingForTask = true;
                         _sortingNavigatingToWaitingTargets.Remove(reached.RobotId);
                         _pendingWaitingPlanningRobots.Remove(reached.RobotId);
+                        _waitingReturnPlanningCooldownUntil.Remove(reached.RobotId);
                         // 小车到达等待区网格停稳，一次性装配直达上货工位的完整固定路径，初始授权为 0 (底层移动闭塞自然排队推进)
                         var fixedPath = router.GetPrecomputedPathToPick(simRobot.ConfirmedGrid);
                         _app.Engine.LoadRobotPathWithCentering(simRobot.Id, fixedPath, initialAuthorizedIndex: 0);
@@ -983,9 +993,14 @@ namespace WarehouseGridSimulation.Skia.UI
             lock (_targetsLock)
             {
                 _pendingWaitingPlanningRobots.Remove(completed.RobotId);
-                if (!completed.Success)
+                if (completed.Success)
+                {
+                    _waitingReturnPlanningCooldownUntil.Remove(completed.RobotId);
+                }
+                else
                 {
                     _sortingNavigatingToWaitingTargets.Remove(completed.RobotId);
+                    _waitingReturnPlanningCooldownUntil[completed.RobotId] = now + 1.0;
                 }
 
                 if (completed.Success && robotIndex >= 0 && robotIndex < _multiTargets.Count)

@@ -19,6 +19,8 @@ namespace WarehouseGridSimulation.Core.Traffic
         private readonly HashSet<GridPoint> _outboundCorridorGrids = new HashSet<GridPoint>();
         private readonly HashSet<GridPoint> _exitGrids = new HashSet<GridPoint>();
         private readonly Dictionary<GridPoint, IReadOnlyList<GridPoint>> _pathsToPick = new Dictionary<GridPoint, IReadOnlyList<GridPoint>>();
+        private readonly List<GridPoint> _leftBlockGrids = new List<GridPoint>();
+        private readonly List<GridPoint> _rightBlockGrids = new List<GridPoint>();
 
         public GridPoint PickGrid => _pickGrid;
         public GridPoint EntryGrid => _entryGrid;
@@ -48,6 +50,18 @@ namespace WarehouseGridSimulation.Core.Traffic
             foreach (var st in waitingStations)
             {
                 _waitingGrids.Add(st.Position);
+                if (st.Position.X < _pickGrid.X)
+                {
+                    _leftBlockGrids.Add(st.Position);
+                }
+                else if (st.Position.X > _pickGrid.X)
+                {
+                    _rightBlockGrids.Add(st.Position);
+                }
+                else
+                {
+                    _leftBlockGrids.Add(st.Position);
+                }
             }
 
             // 1. 确定等待区入口：若有明确命名为入口的站点则优先选用，否则自适应选取距离上货口最远端作为入口
@@ -147,18 +161,87 @@ namespace WarehouseGridSimulation.Core.Traffic
 
         public GridPoint? FindBestWaitingGridForReturn(IEnumerable<GridPoint> occupiedOrReservedGrids)
         {
-            // 寻找等待区中未被占用且优先靠近入口端(队尾)的最佳空闲等待格。
+            // 兼容性重载：寻找等待区中未被占用且远离上货口就远排队的最佳空闲等待格。
             // occupiedOrReservedGrids: 当前已被其他小车物理占有或预约锁定的栅格集合。
+            return FindBestWaitingGridForReturn(null, occupiedOrReservedGrids);
+        }
+
+        public GridPoint? FindBestWaitingGridForReturn(GridPoint? robotGrid, IEnumerable<GridPoint> occupiedOrReservedGrids)
+        {
+            // 根据就近原则与等待区块负荷选择目标等待区块，并在区块内按远离上货口就远原则选择具体排队栅格。
+            // robotGrid: 小车当前所在栅格（可选）；occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合。
             var occupiedSet = occupiedOrReservedGrids != null
                 ? new HashSet<GridPoint>(occupiedOrReservedGrids)
                 : new HashSet<GridPoint>();
 
-            return _waitingGrids
-                .Where(g => !occupiedSet.Contains(g))
-                .OrderBy(g => g.ManhattanDistance(_entryGrid))
-                .ThenByDescending(g => g.ManhattanDistance(_pickGrid))
-                .ThenBy(g => g.Y)
+            var availableAll = _waitingGrids.Where(g => !occupiedSet.Contains(g)).ToList();
+            if (availableAll.Count == 0) return null;
+
+            // 若无左右分块（单侧等待区地图），直接在全体可用格中按远离上货口就远原则排序
+            if (_leftBlockGrids.Count == 0 || _rightBlockGrids.Count == 0)
+            {
+                return PickFarthestGridFromPick(availableAll, false);
+            }
+
+            var leftAvailable = _leftBlockGrids.Where(g => !occupiedSet.Contains(g)).ToList();
+            var rightAvailable = _rightBlockGrids.Where(g => !occupiedSet.Contains(g)).ToList();
+
+            // 若某一区块已无空闲格，退化选择另一区块
+            if (leftAvailable.Count == 0) return PickFarthestGridFromPick(rightAvailable, true);
+            if (rightAvailable.Count == 0) return PickFarthestGridFromPick(leftAvailable, false);
+
+            // 两个区块均有空闲位置，依据就近原则与负荷均衡择优选择区块
+            List<GridPoint> chosenBlock;
+            bool isRight;
+
+            if (robotGrid.HasValue)
+            {
+                var rPos = robotGrid.Value;
+                if (rPos.X < _pickGrid.X)
+                {
+                    chosenBlock = leftAvailable;
+                    isRight = false;
+                }
+                else if (rPos.X > _pickGrid.X)
+                {
+                    chosenBlock = rightAvailable;
+                    isRight = true;
+                }
+                else
+                {
+                    isRight = rightAvailable.Count > leftAvailable.Count;
+                    chosenBlock = isRight ? rightAvailable : leftAvailable;
+                }
+            }
+            else
+            {
+                isRight = rightAvailable.Count > leftAvailable.Count;
+                chosenBlock = isRight ? rightAvailable : leftAvailable;
+            }
+
+            return PickFarthestGridFromPick(chosenBlock, isRight);
+        }
+
+        private GridPoint? PickFarthestGridFromPick(List<GridPoint> candidates, bool isRightBlock)
+        {
+            // 在候选网格中按就远原则（距上货口曼哈顿距离最大）选择队尾排队格。
+            // candidates: 候选网格列表; isRightBlock: 是否属于右侧区块。
+            if (candidates == null || candidates.Count == 0) return null;
+
+            if (isRightBlock)
+            {
+                return candidates
+                    .OrderByDescending(g => g.ManhattanDistance(_pickGrid))
+                    .ThenByDescending(g => g.X)
+                    .ThenByDescending(g => g.Y)
+                    .Cast<GridPoint?>()
+                    .FirstOrDefault();
+            }
+
+            return candidates
+                .OrderByDescending(g => g.ManhattanDistance(_pickGrid))
                 .ThenBy(g => g.X)
+                .ThenByDescending(g => g.Y)
                 .Cast<GridPoint?>()
                 .FirstOrDefault();
         }
