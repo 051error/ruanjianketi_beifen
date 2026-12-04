@@ -91,6 +91,9 @@ namespace WarehouseGridSimulation.Core.Traffic
                 var mc = engine.GetMotionController(robotId);
                 if (r == null || mc == null || !mc.HasPath || mc.CurrentPath.Count == 0) continue;
 
+                // 处于等待区内的小车严禁执行自主绕障重规划
+                if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == r.ConfirmedGrid)) continue;
+
                 var goal = mc.CurrentPath[^1];
                 if (r.ConfirmedGrid == goal) continue;
 
@@ -177,6 +180,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (victimId > 0 && engine.PathPlanner != null)
                 {
                     var victimRobot = engine.GetRobot(victimId);
+                    if (victimRobot != null && engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == victimRobot.ConfirmedGrid)) continue;
                     var victimMc = engine.GetMotionController(victimId);
                     if (victimRobot != null && victimMc != null && victimMc.HasPath && victimMc.CurrentPath.Count > 0)
                     {

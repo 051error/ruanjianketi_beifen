@@ -164,6 +164,10 @@ namespace WarehouseGridSimulation.Core.Traffic
                 return report;
             }
 
+            var waitingZoneGrids = map?.WaitingStations != null
+                ? new HashSet<GridPoint>(map.WaitingStations.Select(s => s.Position))
+                : new HashSet<GridPoint>();
+
             // 1. 停滞候选车筛选 (对比网格位移与运动状态)
             var stalledCandidates = new List<int>();
             foreach (var r in robots)
@@ -172,6 +176,14 @@ namespace WarehouseGridSimulation.Core.Traffic
                 bool hasActiveMission = controller != null && controller.HasPath && !controller.IsPathCompleted;
 
                 if (!hasActiveMission)
+                {
+                    _lastProgressGrid[r.Id] = r.ConfirmedGrid;
+                    _lastProgressTime[r.Id] = currentSimSeconds;
+                    continue;
+                }
+
+                // 处于等待区内的小车属于工艺队列有序排队，绝非死锁停滞，坚决不纳入停滞重规划候选车
+                if (waitingZoneGrids.Contains(r.ConfirmedGrid))
                 {
                     _lastProgressGrid[r.Id] = r.ConfirmedGrid;
                     _lastProgressTime[r.Id] = currentSimSeconds;
@@ -208,8 +220,10 @@ namespace WarehouseGridSimulation.Core.Traffic
             {
                 var rBot = robots.FirstOrDefault(b => b.Id == rId);
                 var rCtrl = getController?.Invoke(rId);
-                return rBot != null && rCtrl != null &&
-                       (rCtrl.IsPathCompleted || rCtrl.CurrentPath.Count == 0) &&
+                if (rBot == null || rCtrl == null) return false;
+                // 处于等待区内的小车属于正常排队序列，绝非死锁停泊车
+                if (waitingZoneGrids.Contains(rBot.ConfirmedGrid)) return false;
+                return (rCtrl.IsPathCompleted || rCtrl.CurrentPath.Count == 0) &&
                        rBot.LinearVelocity <= 0.05f;
             }
 
