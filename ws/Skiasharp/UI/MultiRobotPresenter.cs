@@ -30,6 +30,7 @@ namespace WarehouseGridSimulation.Skia.UI
         private readonly HashSet<int> _pendingRecoveryRobots = new HashSet<int>();
         private readonly HashSet<int> _recoveryPlanningRobots = new HashSet<int>();
         private readonly HashSet<int> _sortingReturningRobots = new HashSet<int>();
+        private readonly HashSet<int> _pendingWaitingPlanningRobots = new HashSet<int>();
         private readonly Dictionary<int, GridPoint> _sortingNavigatingToWaitingTargets = new Dictionary<int, GridPoint>();
         private WaitingZonePathRouter _waitingRouter;
         private GridMap _cachedRouterMap;
@@ -87,6 +88,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingRecoveryRobots.Clear();
                 _recoveryPlanningRobots.Clear();
                 _sortingReturningRobots.Clear();
+                _pendingWaitingPlanningRobots.Clear();
                 _sortingNavigatingToWaitingTargets.Clear();
                 _nextRetryAllowedTime.Clear();
                 _retryFailureCounts.Clear();
@@ -469,6 +471,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 _pendingReassignRobots.Remove(robotId);
                 _pendingRecoveryRobots.Remove(robotId);
                 _recoveryPlanningRobots.Remove(robotId);
+                _pendingWaitingPlanningRobots.Remove(robotId);
             }
         }
 
@@ -604,9 +607,16 @@ namespace WarehouseGridSimulation.Skia.UI
                             robot.SortingStage = SortingTaskStatus.MovingToPick;
                             robot.IsWaitingForTask = true;
                             _sortingNavigatingToWaitingTargets.Remove(robot.Id);
+                            _pendingWaitingPlanningRobots.Remove(robot.Id);
                             // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞安全排队推进)
                             var fixedPath = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
                             _app.Engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0);
+                            continue;
+                        }
+
+                        // 异步规划挂起门禁：若该小车已处于后台异步寻路队列中，坚决跳过，绝不重复选点与派发
+                        if (_pendingWaitingPlanningRobots.Contains(robot.Id))
+                        {
                             continue;
                         }
 
@@ -615,14 +625,16 @@ namespace WarehouseGridSimulation.Skia.UI
                             var bestGrid = router.FindBestWaitingGridForReturn(occupiedWaitingGrids) ?? router.FindBestAvailableWaitingGrid(occupiedWaitingGrids);
                             if (bestGrid.HasValue)
                             {
-                                _sortingNavigatingToWaitingTargets[robot.Id] = bestGrid.Value;
-                                occupiedWaitingGrids.Add(bestGrid.Value);
+                                var targetGrid = bestGrid.Value;
+                                _pendingWaitingPlanningRobots.Add(robot.Id);
+                                _sortingNavigatingToWaitingTargets[robot.Id] = targetGrid;
+                                occupiedWaitingGrids.Add(targetGrid);
                                 _app.StartMultiRobotNavigationForRobot(
                                     robot.Id,
-                                    bestGrid.Value,
+                                    targetGrid,
                                     _activePlanner ?? MultiAgentPlannerRegistry.Default,
                                     _app.Status.EngineGeneration,
-                                    customBlocked: pt => router.IsOutboundCorridor(pt));
+                                    customBlocked: pt => pt != targetGrid && router.IsOutboundCorridor(pt));
                             }
                         }
                     }
@@ -852,6 +864,7 @@ namespace WarehouseGridSimulation.Skia.UI
                         simRobot.SortingStage = SortingTaskStatus.MovingToPick;
                         simRobot.IsWaitingForTask = true;
                         _sortingNavigatingToWaitingTargets.Remove(reached.RobotId);
+                        _pendingWaitingPlanningRobots.Remove(reached.RobotId);
                         // 小车到达等待区网格停稳，一次性装配直达上货工位的完整固定路径，初始授权为 0 (底层移动闭塞自然排队推进)
                         var fixedPath = router.GetPrecomputedPathToPick(simRobot.ConfirmedGrid);
                         _app.Engine.LoadRobotPathWithCentering(simRobot.Id, fixedPath, initialAuthorizedIndex: 0);
@@ -969,6 +982,12 @@ namespace WarehouseGridSimulation.Skia.UI
             double now = _navStopwatch.Elapsed.TotalSeconds;
             lock (_targetsLock)
             {
+                _pendingWaitingPlanningRobots.Remove(completed.RobotId);
+                if (!completed.Success)
+                {
+                    _sortingNavigatingToWaitingTargets.Remove(completed.RobotId);
+                }
+
                 if (completed.Success && robotIndex >= 0 && robotIndex < _multiTargets.Count)
                 {
                     _multiTargets[robotIndex] = new Point(completed.Target.X, completed.Target.Y);
