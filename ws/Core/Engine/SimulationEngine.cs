@@ -664,6 +664,16 @@ namespace WarehouseGridSimulation.Core.Engine
                         {
                             ReservationManager.ReleasePreviousGridOnTurnCompleted(robot.Id, robot.ConfirmedGrid);
                         }
+
+                        // 排队停稳即刻释放：在等待区或到达即释放模式下，在途小车在当前确认网格完全停稳时，车体已完全收容在网格内，立即释放身后历史栅格与通道边锁
+                        if (robot.MotionState == RobotMotionState.Stopped &&
+                            robot.LinearVelocity <= robot.Config.SpeedTolerance &&
+                            Math.Abs(robot.AngularVelocity) <= 0.05f &&
+                            (ReservationManager.DelayReleaseMode == ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival ||
+                             (Map?.WaitingStations != null && Map.WaitingStations.Any(s => s.Position == robot.ConfirmedGrid))))
+                        {
+                            ReservationManager.ReleasePreviousGridsOnQueueStopped(robot.Id, robot.ConfirmedGrid);
+                        }
                     }
 
                     // 检查机器人是否到达终点停稳

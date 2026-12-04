@@ -381,6 +381,44 @@ namespace WarehouseGridSimulation.Core.Traffic
             _occupiedGrids[currentGrid] = robotId;
         }
 
+        public void ReleasePreviousGridsOnQueueStopped(int robotId, GridPoint currentGrid)
+        {
+            // 当机器人在排队或通道中停稳对齐在当前栅格时，释放已完全脱离的身后历史网格物理占用与通道边锁。
+            // robotId: 目标机器人全局唯一编号; currentGrid: 机器人当前停稳确认的物理栅格坐标。
+            var occupiedKeysToRemove = new List<GridPoint>();
+            foreach (var kvp in _occupiedGrids)
+            {
+                if (kvp.Value == robotId && kvp.Key != currentGrid)
+                {
+                    occupiedKeysToRemove.Add(kvp.Key);
+                }
+            }
+            foreach (var key in occupiedKeysToRemove)
+            {
+                _occupiedGrids.Remove(key);
+            }
+
+            if (_confirmedFootprints.TryGetValue(robotId, out var footprints))
+            {
+                for (int i = 0; i < footprints.Count; i++)
+                {
+                    var pastGrid = footprints[i];
+                    if (pastGrid != currentGrid)
+                    {
+                        if (i < footprints.Count - 1)
+                        {
+                            var nextPastGrid = footprints[i + 1];
+                            _reservedEdges.Remove(GetDirectedEdgeKey(pastGrid, nextPastGrid));
+                            _reservedEdges.Remove(GetUndirectedEdgeKey(pastGrid, nextPastGrid));
+                        }
+                    }
+                }
+                _confirmedFootprints[robotId] = new List<GridPoint> { currentGrid };
+            }
+
+            _occupiedGrids[currentGrid] = robotId;
+        }
+
         public void ReleaseTrailOnDestinationReached(int robotId, GridPoint destinationGrid)
         {
             // 当机器人到达最终目的地并停稳时，清理先前滞留的身后旧地标占用与边锁，仅保留最终停车栅格。

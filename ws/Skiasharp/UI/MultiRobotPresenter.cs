@@ -418,6 +418,7 @@ namespace WarehouseGridSimulation.Skia.UI
 
             EnsureSortingTasksAvailable();
 
+            _app.SetDelayReleaseMode(ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
             IsMultiNavigating = true;
             IsNavigatingPaused = false;
             _lastSampledMinute = 0;
