@@ -189,7 +189,8 @@ namespace WarehouseGridSimulation.Core.Tasks
                 var tasks = _tasks.Values.Where(t => t.AssignedRobotId == robot.Id).ToList();
                 foreach (var task in tasks)
                 {
-                    if (task.Status == SortingTaskStatus.MovingToDrop || task.Status == SortingTaskStatus.Completed)
+                    // 仅当小车处于装货完毕送往卸货区阶段 (MovingToDrop)，且小车已完全离开上货口物理栅格时，才释放上货工位锁
+                    if (task.Status == SortingTaskStatus.MovingToDrop)
                     {
                         if (robot.ConfirmedGrid != task.PickStation.Position)
                         {
@@ -197,6 +198,7 @@ namespace WarehouseGridSimulation.Core.Tasks
                         }
                     }
 
+                    // 仅当小车处于已完成阶段 (Completed)，且小车已离开卸货口物理栅格时，才释放卸货工位锁
                     if (task.Status == SortingTaskStatus.Completed)
                     {
                         if (robot.ConfirmedGrid != task.DropStation.Position)

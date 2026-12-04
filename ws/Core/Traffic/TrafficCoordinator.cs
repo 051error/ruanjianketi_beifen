@@ -75,10 +75,11 @@ namespace WarehouseGridSimulation.Core.Traffic
             ISet<int> manualOverrideRobotIds,
             float dt,
             float simulationTime,
-            Action<string> logAction)
+            Action<string> logAction,
+            Func<int, GridPoint, bool> stationAuthorizationGuard = null)
         {
             // 推进机群三格移动闭塞与路径前瞻步数动态授权。
-            // robots: 当前受控的机器人列表; motionControllers: 运动控制器映射表; reservationManager: 栅格时空预约管理器; config: 仿真配置; manualOverrideRobotIds: 处于人工接管的机器人编号集合; dt: 步进时间间隔; simulationTime: 当前物理仿真累计时间; logAction: 交通诊断日志输出委托。
+            // robots: 当前受控的机器人列表; motionControllers: 运动控制器映射表; reservationManager: 栅格时空预约管理器; config: 仿真配置; manualOverrideRobotIds: 处于人工接管的机器人编号集合; dt: 步进时间间隔; simulationTime: 当前物理仿真累计时间; logAction: 交通诊断日志输出委托; stationAuthorizationGuard: 可选的工位准入业务授权守卫委托。
             if (robots == null || reservationManager == null) return;
 
             foreach (var robot in robots)
@@ -95,6 +96,13 @@ namespace WarehouseGridSimulation.Core.Traffic
                         int toIndex = fromIndex + 1;
                         GridPoint fromGrid = controller.CurrentPath[fromIndex];
                         GridPoint toGrid = controller.CurrentPath[toIndex];
+
+                        if (stationAuthorizationGuard != null && !stationAuthorizationGuard(robot.Id, toGrid))
+                        {
+                            _authorizationFailures[robot.Id] = new AuthorizationFailureDiagnostic { FromGrid = fromGrid, ToGrid = toGrid, Reason = "目标工位未获业务独占锁授权", BlockingRobotId = null };
+                            reservationManager.AccumulateWaitTime(robot.Id, fromGrid, dt, "目标工位未获业务独占锁授权");
+                            break;
+                        }
 
                         if (reservationManager.TryAcquireStepAuthorization(robot.Id, fromGrid, toGrid, out string failReason))
                         {

@@ -42,6 +42,7 @@ namespace WarehouseGridSimulation.Skia.UI
         private readonly Dictionary<int, double> _nextRetryAllowedTime = new Dictionary<int, double>();
         private readonly Dictionary<int, int> _retryFailureCounts = new Dictionary<int, int>();
         private string _lastSortingDispatchDiagnostic;
+        private double? _lastSortingSimulationTime;
 
         public bool IsMultiNavigating { get; private set; }
         public bool IsNavigatingPaused { get; private set; }
@@ -100,6 +101,7 @@ namespace WarehouseGridSimulation.Skia.UI
             _lastCompletedCountAtMinute = 0;
             _lastRetryTimestampSeconds = 0;
             _lastRecoveryRetryTimestampSeconds = 0;
+            _lastSortingSimulationTime = null;
             _navStopwatch.Reset();
             _app.ResumeNavigation();
             _app.ResetCollisionStatistics();
@@ -147,6 +149,22 @@ namespace WarehouseGridSimulation.Skia.UI
                     {
                         _waitingRouter = new WaitingZonePathRouter(map);
                         _cachedRouterMap = map;
+                        if (_app.Engine != null)
+                        {
+                            var pickGrid = _waitingRouter.PickGrid;
+                            var pickStation = map.PickStations.FirstOrDefault();
+                            if (pickStation != null)
+                            {
+                                _app.Engine.StationAuthorizationGuard = (robotId, toGrid) =>
+                                {
+                                    if (toGrid == pickGrid)
+                                    {
+                                        return _app.SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id) == robotId;
+                                    }
+                                    return true;
+                                };
+                            }
+                        }
                     }
                     catch
                     {
@@ -208,9 +226,17 @@ namespace WarehouseGridSimulation.Skia.UI
             {
                 foreach (var r in _app.Engine.Robots)
                 {
-                    r.IsWaitingForTask = router != null && router.IsInWaitingZone(r.ConfirmedGrid);
+                    bool inWaiting = router != null && router.IsInWaitingZone(r.ConfirmedGrid);
+                    r.IsWaitingForTask = inWaiting;
+                    r.SortingStage = inWaiting ? SortingTaskStatus.MovingToPick : SortingTaskStatus.MovingToWait;
                     r.HasCargo = false;
                     r.CurrentTaskId = null;
+                    if (inWaiting && router != null)
+                    {
+                        // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞自然排队推进)
+                        var fixedPath = router.GetPrecomputedPathToPick(r.ConfirmedGrid);
+                        _app.Engine.LoadRobotPathWithCentering(r.Id, fixedPath, initialAuthorizedIndex: 0);
+                    }
                 }
             }
 
@@ -394,6 +420,7 @@ namespace WarehouseGridSimulation.Skia.UI
             _lastCompletedCountAtMinute = 0;
             TaskEfficiencyPerMinute = 0;
             _navStopwatch.Restart();
+            _lastSortingSimulationTime = _app.Engine?.SimulationTime;
             _app.ResumeNavigation();
 
             PublishStatus($"分拣调度已启动: 采用预计算固定路径流水线推进 (算法: {selectedPlanner.Name})", UiStatusTone.Success);
@@ -404,6 +431,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 暂停导航任务中所有机器人运动并平滑减速停稳，不清除任何路径或预约资源。
             if (!IsMultiNavigating || IsNavigatingPaused) return;
             IsNavigatingPaused = true;
+            _lastSortingSimulationTime = null;
             _navStopwatch.Stop();
             _app.PauseNavigation();
             PublishStatus("分拣调度已暂停 (按原规划路线保持就绪)", UiStatusTone.Warning);
@@ -414,6 +442,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 恢复所有机器人按原规划路线继续行进。
             if (!IsMultiNavigating || !IsNavigatingPaused) return;
             IsNavigatingPaused = false;
+            _lastSortingSimulationTime = _app.Engine?.SimulationTime;
             _navStopwatch.Start();
             _app.ResumeNavigation();
             PublishStatus("分拣调度已恢复: 继续按原规划路线行进...", UiStatusTone.Info);
@@ -424,6 +453,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 停止当前多机导航并暂停物理推进。
             IsMultiNavigating = false;
             IsNavigatingPaused = false;
+            _lastSortingSimulationTime = null;
             _navStopwatch.Stop();
             _app.StopMultiRobotNavigation();
             PublishStatus($"多机调度已停止 (耗时 {_navStopwatch.Elapsed.TotalSeconds:F1}s)", UiStatusTone.Warning);
@@ -469,20 +499,30 @@ namespace WarehouseGridSimulation.Skia.UI
             if (Mode == SimulationMode.Sorting && _app.Engine != null)
             {
                 EnsureSortingTasksAvailable();
-                float dt = _app.Engine.Config.FixedDeltaTime;
                 double now = _app.Engine.SimulationTime;
+                float dt = 0f;
+                if (_lastSortingSimulationTime.HasValue)
+                {
+                    double diff = now - _lastSortingSimulationTime.Value;
+                    if (diff > 0.0)
+                    {
+                        dt = (float)diff;
+                    }
+                }
+                _lastSortingSimulationTime = now;
+
                 var map = _app.CurrentMap;
                 var router = GetWaitingRouter();
                 var pickStation = map?.PickStations.FirstOrDefault();
 
-                // 1. 推进工位作业与停留计时 (2.0s 装货 / 2.0s 卸货)
+                // 1. 推进工位作业与停留计时 (2.0s 装货 / 2.0s 卸货，严格按物理时钟增量推进，若后台无新帧则不虚假累加)
                 foreach (var robot in _app.Engine.Robots)
                 {
                     _app.SortingTaskManager.TickStationDwell(dt, robot, now);
                     _app.SortingTaskManager.CheckStationExitAndReleaseLock(robot);
 
                     var currentTask = _app.SortingTaskManager.GetSnapshots()
-                        .FirstOrDefault(s => s.AssignedRobotId == robot.Id && s.Status != SortingTaskStatus.Failed);
+                        .FirstOrDefault(s => s.AssignedRobotId == robot.Id && s.Status != SortingTaskStatus.Completed && s.Status != SortingTaskStatus.Failed);
 
                     if (currentTask != null)
                     {
@@ -500,27 +540,54 @@ namespace WarehouseGridSimulation.Skia.UI
                             _app.SortingTaskManager.Advance(currentTask.TaskId, SortingTaskStatus.Unloading, now);
                         }
 
-                        // 装货满 2 秒完成：立即规划前往该任务指定的卸货工位
+                        // 续程进站保障：若小车处于前往上货状态但尚未到达上货口，且当前已无有效路径（例如补位单步已走完停稳），装载直达上货口的进站路径
+                        if (currentTask.Status == SortingTaskStatus.MovingToPick &&
+                            robot.ConfirmedGrid != currentTask.PickPosition &&
+                            (!robot.Controller.HasPath || robot.Controller.IsPathCompleted))
+                        {
+                            var pathToPick = router?.GetPrecomputedPathToPick(robot.ConfirmedGrid);
+                            if (pathToPick != null && pathToPick.Count > 1)
+                            {
+                                _app.Engine.LoadRobotPathWithCentering(robot.Id, pathToPick, initialAuthorizedIndex: 0);
+                            }
+                        }
+
+                        // 装货满 2 秒完成：立即规划前往该任务指定的卸货工位 (严禁穿行等待区)
                         if (currentTask.Status == SortingTaskStatus.MovingToDrop && robot.HasCargo)
                         {
                             if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
                             {
-                                _app.StartMultiRobotNavigationForRobot(robot.Id, currentTask.DropPosition, _activePlanner ?? MultiAgentPlannerRegistry.Default, _app.Status.EngineGeneration);
+                                _app.StartMultiRobotNavigationForRobot(
+                                    robot.Id,
+                                    currentTask.DropPosition,
+                                    _activePlanner ?? MultiAgentPlannerRegistry.Default,
+                                    _app.Status.EngineGeneration,
+                                    customBlocked: pt => router != null && router.IsInWaitingZone(pt));
                             }
                         }
-                        // 卸货满 2 秒完成：清理任务关联
-                        else if (currentTask.Status == SortingTaskStatus.Completed && !robot.HasCargo)
+                    }
+                    else
+                    {
+                        // 若当前无活动任务，检查是否刚刚完成了卸货任务：切换为 MovingToWait 并清除待命标志
+                        if (robot.CurrentTaskId.HasValue)
                         {
-                            robot.CurrentTaskId = null;
+                            var completedTask = _app.SortingTaskManager.GetSnapshots()
+                                .FirstOrDefault(s => s.TaskId == robot.CurrentTaskId.Value);
+                            if (completedTask != null && completedTask.Status == SortingTaskStatus.Completed && !robot.HasCargo)
+                            {
+                                robot.CurrentTaskId = null;
+                                robot.SortingStage = SortingTaskStatus.MovingToWait;
+                                robot.IsWaitingForTask = false;
+                            }
                         }
                     }
                 }
 
                 if (router != null && pickStation != null)
                 {
-                    // 2. 针对空载、空闲且尚未处于“等待任务”状态的小车：导航至等待区中距离上货口最近的空闲等待格
+                    // 2. 针对空载、空闲且处于 MovingToWait 状态的小车：导航至等待区中距离上货口最近的空闲等待格
                     var idleExternalRobots = _app.Engine.Robots
-                        .Where(r => !r.HasCargo && r.CurrentTaskId == null && !r.IsWaitingForTask)
+                        .Where(r => !r.HasCargo && r.CurrentTaskId == null && r.SortingStage == SortingTaskStatus.MovingToWait)
                         .ToList();
 
                     var occupiedWaitingGrids = _app.Engine.Robots
@@ -534,8 +601,12 @@ namespace WarehouseGridSimulation.Skia.UI
                     {
                         if (router.IsInWaitingZone(robot.ConfirmedGrid) && robot.LinearVelocity <= 0.01f)
                         {
+                            robot.SortingStage = SortingTaskStatus.MovingToPick;
                             robot.IsWaitingForTask = true;
                             _sortingNavigatingToWaitingTargets.Remove(robot.Id);
+                            // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞安全排队推进)
+                            var fixedPath = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
+                            _app.Engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0);
                             continue;
                         }
 
@@ -556,16 +627,24 @@ namespace WarehouseGridSimulation.Skia.UI
                         }
                     }
 
-                    // 3. 任务发放给距离上货口最近（曼哈顿距离）的处于“等待任务”状态的小车；若距离相等则严格按小车编号升序仲裁
+                    // 3. 严格单一队首出站准入：只有处于 MovingToPick 状态、位于出站出口咽喉格并停稳的小车才允许接单并申请上货工位锁
                     if (!_app.SortingTaskManager.LockManager.IsStationLocked(pickStation.Id))
                     {
                         var candidateRobots = _app.Engine.Robots
-                            .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null && router.IsInWaitingZone(r.ConfirmedGrid) && (!r.Controller.HasPath || r.Controller.IsPathCompleted) && r.LinearVelocity <= r.Config.SpeedTolerance)
+                            .Where(r => r.SortingStage == SortingTaskStatus.MovingToPick &&
+                                        !r.HasCargo && r.CurrentTaskId == null &&
+                                        router.IsExitGrid(r.ConfirmedGrid) &&
+                                        r.LinearVelocity <= r.Config.SpeedTolerance)
                             .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pickStation.Position))
                             .ThenBy(r => r.Id)
                             .ToList();
 
-                        if (candidateRobots.Count == 0 && _app.SortingTaskManager.GetSnapshots().Any(s => s.Status == SortingTaskStatus.Pending)) LogSortingDispatchDiagnostic("[分拣派发等待] 存在待处理任务，但没有路径完成且停稳的等待区候选机器人。"); if (candidateRobots.Count > 0)
+                        if (candidateRobots.Count == 0 && _app.SortingTaskManager.GetSnapshots().Any(s => s.Status == SortingTaskStatus.Pending))
+                        {
+                            LogSortingDispatchDiagnostic("[分拣派发等待] 存在待处理任务，但出站出口格暂无停稳就绪的队首候选机器人。");
+                        }
+
+                        if (candidateRobots.Count > 0)
                         {
                             var candidateRobot = candidateRobots.First();
                             var newTask = _app.SortingTaskManager.TryAssignNext(candidateRobot.Id, now);
@@ -575,34 +654,19 @@ namespace WarehouseGridSimulation.Skia.UI
                                 candidateRobot.IsWaitingForTask = false;
                                 candidateRobot.CurrentTaskId = newTask.TaskId;
 
-                                // 按地图导入期预计算的固定 A* 路径前往上货口，后续由交通协调器逐格申请预约。
-                                var fixedPath = router.GetPrecomputedPathToPick(candidateRobot.ConfirmedGrid);
-                                _app.Engine.LoadRobotPathWithCentering(candidateRobot.Id, fixedPath, initialAuthorizedIndex: 0); LogSortingDispatchDiagnostic($"[分拣任务派发] 任务 #{newTask.TaskId} 已分配给机器人 #{candidateRobot.Id}，路径 {fixedPath[0]} -> {fixedPath[^1]}。");
+                                // 队首车原本已持有直达上货口的完整固定路径；持有工位锁后无需重新装载，底层交通安全锁下一周期自动放行其驶入上货工位
+                                if (!candidateRobot.Controller.HasPath || candidateRobot.Controller.IsPathCompleted)
+                                {
+                                    var fixedPath = router.GetPrecomputedPathToPick(candidateRobot.ConfirmedGrid);
+                                    _app.Engine.LoadRobotPathWithCentering(candidateRobot.Id, fixedPath, initialAuthorizedIndex: 0);
+                                }
+                                LogSortingDispatchDiagnostic($"[分拣任务派发] 任务 #{newTask.TaskId} 已分配给队首机器人 #{candidateRobot.Id}，小车持锁自然驶入上货工位。");
                             }
                         }
-                    } else { LogSortingDispatchDiagnostic($"[分拣派发等待] 上货工位 #{pickStation.Id} 仍由机器人 #{_app.SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id)} 持锁。"); }
-                    var waitingRobots = _app.Engine.Robots
-                        .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null && router.IsInWaitingZone(r.ConfirmedGrid) && (!r.Controller.HasPath || r.Controller.IsPathCompleted) && r.LinearVelocity <= r.Config.SpeedTolerance)
-                        .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pickStation.Position))
-                        .ThenBy(r => r.Id)
-                        .ToList();
-
-                    var currentOccupiedGrids = new HashSet<GridPoint>(_app.Engine.Robots.Select(r => r.ConfirmedGrid));
-                    var claimedNextGrids = new HashSet<GridPoint>();
-
-                    foreach (var wRobot in waitingRobots)
+                    }
+                    else
                     {
-                        var pathToPick = router.GetPrecomputedPathToPick(wRobot.ConfirmedGrid);
-                        if (pathToPick != null && pathToPick.Count > 1)
-                        {
-                            var nextGrid = pathToPick[1];
-                            if (router.IsInWaitingZone(nextGrid) && !currentOccupiedGrids.Contains(nextGrid) && claimedNextGrids.Add(nextGrid))
-                            {
-                                currentOccupiedGrids.Remove(wRobot.ConfirmedGrid);
-                                currentOccupiedGrids.Add(nextGrid);
-                                _app.Engine.LoadRobotPathWithCentering(wRobot.Id, new List<GridPoint> { wRobot.ConfirmedGrid, nextGrid }, initialAuthorizedIndex: 0);
-                            }
-                        }
+                        LogSortingDispatchDiagnostic($"[分拣派发等待] 上货工位 #{pickStation.Id} 仍由机器人 #{_app.SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id)} 持锁。");
                     }
                 }
 
@@ -785,8 +849,12 @@ namespace WarehouseGridSimulation.Skia.UI
                 {
                     if (simRobot != null && !simRobot.HasCargo && simRobot.CurrentTaskId == null)
                     {
+                        simRobot.SortingStage = SortingTaskStatus.MovingToPick;
                         simRobot.IsWaitingForTask = true;
                         _sortingNavigatingToWaitingTargets.Remove(reached.RobotId);
+                        // 小车到达等待区网格停稳，一次性装配直达上货工位的完整固定路径，初始授权为 0 (底层移动闭塞自然排队推进)
+                        var fixedPath = router.GetPrecomputedPathToPick(simRobot.ConfirmedGrid);
+                        _app.Engine.LoadRobotPathWithCentering(simRobot.Id, fixedPath, initialAuthorizedIndex: 0);
                         return;
                     }
                 }

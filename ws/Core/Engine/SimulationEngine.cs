@@ -33,6 +33,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public DeadlockDiagnosticReport LatestDeadlockReport { get; private set; }
         public IDeadlockResolver DeadlockResolver { get; set; } = new HierarchicalDeadlockResolver();
         public TrafficCoordinator TrafficCoordinator { get; } = new TrafficCoordinator();
+        public Func<int, GridPoint, bool> StationAuthorizationGuard { get; set; }
         public RobotManager RobotManager { get; } = new RobotManager();
         public NavigationService NavigationService { get; } = new NavigationService();
         public ManualControlService ManualControlService { get; } = new ManualControlService();
@@ -559,7 +560,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 4：处理交通预约授权
             if (!IsNavigationPaused)
             {
-                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt, SimulationTime, Log);
+                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt, SimulationTime, Log, StationAuthorizationGuard);
 
                 // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
                 TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);

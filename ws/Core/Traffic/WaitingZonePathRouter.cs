@@ -17,12 +17,14 @@ namespace WarehouseGridSimulation.Core.Traffic
         private readonly GridPoint _entryGrid;
         private readonly HashSet<GridPoint> _waitingGrids = new HashSet<GridPoint>();
         private readonly HashSet<GridPoint> _outboundCorridorGrids = new HashSet<GridPoint>();
+        private readonly HashSet<GridPoint> _exitGrids = new HashSet<GridPoint>();
         private readonly Dictionary<GridPoint, IReadOnlyList<GridPoint>> _pathsToPick = new Dictionary<GridPoint, IReadOnlyList<GridPoint>>();
 
         public GridPoint PickGrid => _pickGrid;
         public GridPoint EntryGrid => _entryGrid;
         public IReadOnlyCollection<GridPoint> WaitingGrids => _waitingGrids;
         public IReadOnlyCollection<GridPoint> OutboundCorridorGrids => _outboundCorridorGrids;
+        public IReadOnlyCollection<GridPoint> ExitGrids => _exitGrids;
 
         public WaitingZonePathRouter(GridMap map)
         {
@@ -82,13 +84,14 @@ namespace WarehouseGridSimulation.Core.Traffic
                 }
             }
 
-            // 3. 构建出站走廊集合：包含上货口自身及所有直达上货口的出站出口咽喉网格
+            // 3. 构建出站走廊集合与出站口网格：包含上货口自身及所有直达上货口的出站出口咽喉网格
             _outboundCorridorGrids.Add(_pickGrid);
             foreach (var path in _pathsToPick.Values)
             {
                 if (path.Count >= 2)
                 {
                     _outboundCorridorGrids.Add(path[^2]);
+                    _exitGrids.Add(path[^2]);
                 }
             }
         }
@@ -105,6 +108,13 @@ namespace WarehouseGridSimulation.Core.Traffic
             // 判断指定网格是否属于上货口及其关键出站单向连接走廊。
             // pt: 待判断的网格坐标。
             return _outboundCorridorGrids.Contains(pt);
+        }
+
+        public bool IsExitGrid(GridPoint pt)
+        {
+            // 判断指定网格是否为可直接一步驶入上货工位的出站口咽喉网格。
+            // pt: 待判断的网格坐标。
+            return _exitGrids.Contains(pt);
         }
 
         public IReadOnlyList<GridPoint> GetPrecomputedPathToPick(GridPoint from)

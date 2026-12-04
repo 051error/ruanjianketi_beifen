@@ -1,6 +1,7 @@
 using System;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Motion;
+using WarehouseGridSimulation.Core.Tasks;
 
 namespace WarehouseGridSimulation.Core.Robots
 {
@@ -19,6 +20,7 @@ namespace WarehouseGridSimulation.Core.Robots
 
         public bool HasCargo { get; set; }
         public bool IsWaitingForTask { get; set; } = false;
+        public SortingTaskStatus SortingStage { get; set; } = SortingTaskStatus.MovingToPick;
         public int? CurrentTaskId { get; set; }
         public bool HasCollided { get; set; } = false;
         public float BatteryPercentage { get; set; } = 100f;

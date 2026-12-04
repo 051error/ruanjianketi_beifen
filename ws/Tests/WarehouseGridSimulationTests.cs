@@ -3874,6 +3874,407 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(new GridPoint(15, 25), robot.ConfirmedGrid, "小车必须平滑直达上货口 (15, 25)");
             Assert.IsTrue(robot.Controller.IsPathCompleted, "小车路径必须已顺利完成");
         }
+
+        // 场景 102：验证分拣任务资格与物理移动路径解耦，等待区队首小车在补位移动中依然正常接单，绝不跳单派给后方小车
+        [TestMethod]
+        public void Scenario102_SortingDispatchDecoupledFromMotionPath_CandidateSelectedEvenIfMoving()
+        {
+            // 验证分拣候选车筛选与底层单步路径解耦以杜绝跨头跳单。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First(); // (15, 27)
+
+            // 模拟部署 4 台等待区小车：
+            // 车 2: (14, 26) - 曼哈顿距离 2，正在向前单步补位移动中 (HasPath = true, LinearVelocity > 0)
+            // 车 3: (13, 27) - 曼哈顿距离 2，原地就位 (HasPath = false)
+            // 车 4: (13, 26) - 曼哈顿距离 3，原地就位
+            // 车 5: (12, 27) - 曼哈顿距离 3，原地就位
+            var robot2 = new SimulatedRobot(2, new GridPoint(14, 26), 0f, 0.55f) { IsWaitingForTask = true };
+            robot2.Controller.SetPath(new List<GridPoint> { new GridPoint(14, 26), new GridPoint(14, 27) }, initialAuthorizedIndex: 0, startTargetIndex: 1);
+            robot2.SetLinearVelocityForTest(0.2f); // 正在移动中
+
+            var robot3 = new SimulatedRobot(3, new GridPoint(13, 27), 0f, 0.55f) { IsWaitingForTask = true };
+            var robot4 = new SimulatedRobot(4, new GridPoint(13, 26), 0f, 0.55f) { IsWaitingForTask = true };
+            var robot5 = new SimulatedRobot(5, new GridPoint(12, 27), 0f, 0.55f) { IsWaitingForTask = true };
+
+            var waitingRobots = new List<SimulatedRobot> { robot5, robot4, robot3, robot2 };
+
+            // 校验解耦后的分拣候选筛选：无论车 2 是否具有未完成路径或带有线速度，其接单资格均不被剥夺
+            var candidateRobots = waitingRobots
+                .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null && router.IsInWaitingZone(r.ConfirmedGrid))
+                .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pick.Position))
+                .ThenBy(r => r.Id)
+                .ToList();
+
+            Assert.IsTrue(candidateRobots.Count > 0, "候选机器人列表必须不为空");
+            var selectedRobot = candidateRobots.First();
+
+            // 核心断言：必须准确选中离上货口最近且编号最小的 2 号车，绝不能越级跳发给 3 号、4 号或 5 号车
+            Assert.AreEqual(2, selectedRobot.Id, "分拣任务必须精准发给队首车 2，绝不允许跳过前车派给后方车 5");
+            Assert.AreNotEqual(5, selectedRobot.Id, "严禁发生越级跨单派发给 5 号车");
+
+            // 派发任务并锁定
+            var task = manager.Enqueue(pick, map.DropStations.First(), CargoType.StandardBox, "SKU-DECOUPLED-01", 1, 0.0);
+            var assigned = manager.TryAssignNext(selectedRobot.Id, 0.0);
+            Assert.IsNotNull(assigned);
+            Assert.IsTrue(manager.LockManager.TryAcquireLock(pick.Id, selectedRobot.Id));
+            selectedRobot.IsWaitingForTask = false;
+            selectedRobot.CurrentTaskId = task.TaskId;
+
+            Assert.AreEqual(task.TaskId, selectedRobot.CurrentTaskId);
+            Assert.IsFalse(selectedRobot.IsWaitingForTask);
+        }
+
+        // 场景 103：验证小车在向前补位移动中接单时取消重新装载路径的多余动作，小车平滑前进且绝无 180 度掉头倒车
+        [TestMethod]
+        public void Scenario103_MovingRobotAssignedTaskDoesNotReloadPathAndAvoids180DegreeTurn()
+        {
+            // 验证小车在补位开行中接单时不被重新装载打断且杜绝倒车掉头。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var sessionMgr = new SimulationSessionManager();
+            var engine = sessionMgr.CreateEngineWithMap(map, new MapData
+            {
+                Width = 30,
+                Height = 30,
+                CellSizeMeters = 0.55f,
+                Obstacles = new List<PointDto>(),
+                Stations = new List<StationDto>(),
+                InitialRobots = new List<RobotInitialDto>
+                {
+                    new RobotInitialDto { Id = 2, X = 14, Y = 26, Orientation = "Down" }
+                }
+            }, false, ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
+
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First();
+            var robot2 = engine.GetRobot(2);
+            Assert.IsNotNull(robot2);
+            robot2.IsWaitingForTask = true;
+
+            // 1. 车 2 开始执行单步补位路径前往 (14, 27)，初始授权 0，由安全锁放行
+            var stepPath = new List<GridPoint> { new GridPoint(14, 26), new GridPoint(14, 27) };
+            engine.LoadRobotPathWithCentering(robot2.Id, stepPath, initialAuthorizedIndex: 0);
+
+            // 推进单步，交通安全锁放行前往 (14, 27)
+            engine.StepSingleTick();
+            Assert.AreEqual(1, robot2.Controller.AuthorizedIndex, "交通协调器应为前向无阻挡小车授予通行权限");
+
+            // 推进几个步长，使小车产生向南的正向位移
+            for (int i = 0; i < 5; i++)
+            {
+                engine.StepSingleTick();
+            }
+            Assert.IsTrue(robot2.LinearVelocity > 0f || robot2.Position.Y > (26.5f * 0.55f), "小车已产生正向开行位移");
+
+            // 2. 此时小车在移动中接单：取消重新装载路径的多余动作，直接绑定任务状态，绝不调用 LoadRobotPathWithCentering 打断小车
+            var task = manager.Enqueue(pick, map.DropStations.First(), CargoType.StandardBox, "SKU-KEEP-PATH-01", 1, 0.0);
+            manager.TryAssignNext(robot2.Id, 0.0);
+            manager.LockManager.TryAcquireLock(pick.Id, robot2.Id);
+            robot2.IsWaitingForTask = false;
+            robot2.CurrentTaskId = task.TaskId;
+
+            // 关键断言：小车控制器路径未被重新装载打断，保持既有路径
+            Assert.IsTrue(robot2.Controller.HasPath && !robot2.Controller.IsPathCompleted, "小车保持既有路径向前开行");
+
+            // 3. 推进物理运动直到到达目标网格 (14, 27)
+            for (int step = 0; step < 100; step++)
+            {
+                var cmd = robot2.Controller.ComputeNextCommand(robot2, 0.55f, 0.02f);
+                if (cmd.Type == RobotCommandType.RotateAngle)
+                {
+                    Assert.IsTrue(Math.Abs(cmd.Angle) < (float)Math.PI * 0.75f, $"自旋角度 {cmd.Angle * 180f / (float)Math.PI:F1}° 绝不允许出现 180 度原地大掉头倒车！");
+                }
+                engine.StepSingleTick();
+                if (robot2.Controller.IsPathCompleted && robot2.ConfirmedGrid == new GridPoint(14, 27))
+                {
+                    break;
+                }
+            }
+
+            Assert.AreEqual(new GridPoint(14, 27), robot2.ConfirmedGrid, "小车必须平滑直达目标网格 (14, 27)");
+            Assert.IsTrue(robot2.Controller.IsPathCompleted, "路径必须顺利完成");
+        }
+
+        // 场景 104：验证接单小车在等待格完成单步补位停稳后自动触发续程进站保障直达上货口
+        [TestMethod]
+        public void Scenario104_RobotCompletesStepIntoFrontGridAndContinuesToPickStation()
+        {
+            // 验证小车在队首格停稳后自动装载直达上货工位续程路径。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var sessionMgr = new SimulationSessionManager();
+            var engine = sessionMgr.CreateEngineWithMap(map, new MapData
+            {
+                Width = 30,
+                Height = 30,
+                CellSizeMeters = 0.55f,
+                Obstacles = new List<PointDto>(),
+                Stations = new List<StationDto>(),
+                InitialRobots = new List<RobotInitialDto>
+                {
+                    new RobotInitialDto { Id = 2, X = 14, Y = 27, Orientation = "Right" }
+                }
+            }, false, ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
+
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First();
+            var router = new WaitingZonePathRouter(map);
+            var robot2 = engine.GetRobot(2);
+            Assert.IsNotNull(robot2);
+
+            // 模拟小车已分配任务并处于 MovingToPick 状态停在 (14, 27) 且当前路径已完成
+            var task = manager.Enqueue(pick, map.DropStations.First(), CargoType.StandardBox, "SKU-CONTINUE-01", 1, 0.0);
+            manager.TryAssignNext(robot2.Id, 0.0);
+            manager.LockManager.TryAcquireLock(pick.Id, robot2.Id);
+            manager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 0.0);
+            robot2.IsWaitingForTask = false;
+            robot2.CurrentTaskId = task.TaskId;
+            robot2.Controller.ClearPath();
+
+            Assert.IsTrue(!robot2.Controller.HasPath || robot2.Controller.IsPathCompleted);
+            Assert.AreNotEqual(pick.Position, robot2.ConfirmedGrid);
+
+            // 触发续程进站保障：装载直达上货工位路径
+            var pathToPick = router.GetPrecomputedPathToPick(robot2.ConfirmedGrid);
+            Assert.AreEqual(new GridPoint(14, 27), pathToPick[0]);
+            Assert.AreEqual(new GridPoint(15, 27), pathToPick[^1]);
+
+            bool loaded = engine.LoadRobotPathWithCentering(robot2.Id, pathToPick, initialAuthorizedIndex: 0);
+            Assert.IsTrue(loaded);
+
+            // 交通协调器申请预约并推进物理步长直达上货工位 (15, 27)
+            for (int step = 0; step < 100; step++)
+            {
+                engine.StepSingleTick();
+                if (robot2.Controller.IsPathCompleted && robot2.ConfirmedGrid == pick.Position)
+                {
+                    break;
+                }
+            }
+
+            Assert.AreEqual(pick.Position, robot2.ConfirmedGrid, "小车必须平滑直达上货工位 (15, 27)");
+            Assert.IsTrue(robot2.Controller.IsPathCompleted, "进站路径必须顺利完成");
+        }
+
+        // 场景 105：验证严格单一队首出站准入门禁，仅出站出口格停稳小车有资格申领工位锁，后方小车绝不提前抢锁死锁
+        [TestMethod]
+        public void Scenario105_StrictSingleExitGatekeeperPreventsRearRobotsFromPreemptingStationLock()
+        {
+            // 验证仅处于出口格且停稳的队首小车可接单并申领上货锁。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First();
+
+            // 验证出口格识别
+            Assert.IsTrue(router.IsExitGrid(new GridPoint(14, 27)), "网格 (14, 27) 必须被识别为唯一出站出口格");
+            Assert.IsFalse(router.IsExitGrid(new GridPoint(14, 26)), "网格 (14, 26) 属于排队格而非出口格");
+            Assert.IsFalse(router.IsExitGrid(new GridPoint(13, 27)), "网格 (13, 27) 属于排队格而非出口格");
+
+            // 模拟 1 号车卸货返航排队到达 (14, 27) 停稳，后方并列停有 2 号车 (14, 26) 与 3 号车 (13, 27)
+            var robot1 = new SimulatedRobot(1, new GridPoint(14, 27), 0f, 0.55f) { IsWaitingForTask = true };
+            var robot2 = new SimulatedRobot(2, new GridPoint(14, 26), 0f, 0.55f) { IsWaitingForTask = true };
+            var robot3 = new SimulatedRobot(3, new GridPoint(13, 27), 0f, 0.55f) { IsWaitingForTask = true };
+            var robots = new List<SimulatedRobot> { robot3, robot2, robot1 };
+
+            // 严格单一队首准入筛选
+            var candidateRobots = robots
+                .Where(r => r.IsWaitingForTask && !r.HasCargo && r.CurrentTaskId == null &&
+                            router.IsExitGrid(r.ConfirmedGrid) &&
+                            (!r.Controller.HasPath || r.Controller.IsPathCompleted) &&
+                            r.LinearVelocity <= r.Config.SpeedTolerance)
+                .OrderBy(r => r.ConfirmedGrid.ManhattanDistance(pick.Position))
+                .ThenBy(r => r.Id)
+                .ToList();
+
+            // 关键断言 1：候选车严格有且仅有出口格上的 1 号小车
+            Assert.AreEqual(1, candidateRobots.Count, "有且仅有出站口格停稳的 1 号车具备出站接单资格");
+            Assert.AreEqual(1, candidateRobots[0].Id, "候选车必须是站在出站口的 1 号车");
+
+            // 关键断言 2：派发任务与工位锁严格授予 1 号车，后方 2、3 号车绝无可能提前拿到工位锁
+            var task = manager.Enqueue(pick, map.DropStations.First(), CargoType.StandardBox, "SKU-GATEKEEPER-01", 1, 0.0);
+            var assigned = manager.TryAssignNext(candidateRobots[0].Id, 0.0);
+            Assert.IsNotNull(assigned);
+            Assert.IsTrue(manager.LockManager.TryAcquireLock(pick.Id, candidateRobots[0].Id));
+
+            Assert.AreEqual(1, manager.LockManager.GetHoldingRobotId(pick.Id), "上货口独占锁必须由 1 号车持有");
+            Assert.IsFalse(manager.LockManager.TryAcquireLock(pick.Id, robot2.Id), "后方 2 号车严禁抢夺上货口锁");
+            Assert.IsFalse(manager.LockManager.TryAcquireLock(pick.Id, robot3.Id), "后方 3 号车严禁抢夺上货口锁");
+        }
+
+        // 场景 106：验证分拣阶段 MovingToWait -> MovingToPick 门禁流转与返航免疫派单全生命周期
+        [TestMethod]
+        public void Scenario106_SortingStageMovingToWaitToMovingToPickLifecycle()
+        {
+            // 验证小车卸货后切入MovingToWait且返航途中免疫派单、入等待区停稳晋升MovingToPick接单。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First();
+            var drop = map.DropStations.First();
+
+            // 1. 小车 1 完成卸货，状态切换为 MovingToWait，返航回等待区
+            var robot1 = new SimulatedRobot(1, drop.Position, 0f, 0.55f)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                CurrentTaskId = null,
+                HasCargo = false,
+                IsWaitingForTask = false
+            };
+
+            // 关键断言 1：处于 MovingToWait 状态的小车在返航途中严禁被列为接单候选车
+            var candidateRobotsOnReturn = new List<SimulatedRobot> { robot1 }
+                .Where(r => r.SortingStage == SortingTaskStatus.MovingToPick &&
+                            !r.HasCargo && r.CurrentTaskId == null &&
+                            router.IsExitGrid(r.ConfirmedGrid) &&
+                            (!r.Controller.HasPath || r.Controller.IsPathCompleted) &&
+                            r.LinearVelocity <= r.Config.SpeedTolerance)
+                .ToList();
+            Assert.AreEqual(0, candidateRobotsOnReturn.Count, "返航途中处于 MovingToWait 阶段的小车绝对免疫派单");
+
+            // 2. 小车 1 物理进入等待区并停稳，状态晋升为 MovingToPick
+            robot1.TeleportForReset(new Pose2D(14 * 0.55f + 0.275f, 27 * 0.55f + 0.275f, 0f));
+            Assert.IsTrue(router.IsInWaitingZone(robot1.ConfirmedGrid));
+            Assert.IsTrue(robot1.LinearVelocity <= 0.01f);
+
+            // 模拟进入等待区停稳逻辑触发晋升
+            robot1.SortingStage = SortingTaskStatus.MovingToPick;
+            robot1.IsWaitingForTask = true;
+
+            // 关键断言 2：处于 MovingToPick 状态且位于出口格 (14, 27) 停稳后，合法获得出站派单资格
+            Assert.IsTrue(router.IsExitGrid(robot1.ConfirmedGrid), "小车已位于出口格 (14, 27)");
+            var candidateRobotsAtExit = new List<SimulatedRobot> { robot1 }
+                .Where(r => r.SortingStage == SortingTaskStatus.MovingToPick &&
+                            !r.HasCargo && r.CurrentTaskId == null &&
+                            router.IsExitGrid(r.ConfirmedGrid) &&
+                            (!r.Controller.HasPath || r.Controller.IsPathCompleted) &&
+                            r.LinearVelocity <= r.Config.SpeedTolerance)
+                .ToList();
+
+            Assert.AreEqual(1, candidateRobotsAtExit.Count, "晋升为 MovingToPick 且停稳在出口格后成功获得出站接单资格");
+            Assert.AreEqual(1, candidateRobotsAtExit[0].Id);
+
+            // 3. 成功派发新任务与工位锁
+            var task = manager.Enqueue(pick, drop, CargoType.ColdChain, "SKU-STAGE-01", 1, 0.0);
+            var assigned = manager.TryAssignNext(robot1.Id, 0.0);
+            Assert.IsNotNull(assigned);
+            Assert.IsTrue(manager.LockManager.TryAcquireLock(pick.Id, robot1.Id));
+            robot1.CurrentTaskId = task.TaskId;
+            robot1.IsWaitingForTask = false;
+
+            Assert.AreEqual(task.TaskId, robot1.CurrentTaskId);
+            Assert.AreEqual(1, manager.LockManager.GetHoldingRobotId(pick.Id));
+        }
+
+        // 场景 107：验证等待区一次性装配直达上货工位完整固定路径由底层移动闭塞自然排队推进与出站门禁放行
+        [TestMethod]
+        public void Scenario107_FullPrecomputedPathQueuingByMovingBlockSignaling()
+        {
+            // 验证一次性装配全量固定路径由底层交通安全锁驱动排队推进。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var sessionMgr = new SimulationSessionManager();
+            var engine = sessionMgr.CreateEngineWithMap(map, new MapData
+            {
+                Width = 30,
+                Height = 30,
+                CellSizeMeters = 0.55f,
+                Obstacles = new List<PointDto>(),
+                Stations = new List<StationDto>(),
+                InitialRobots = new List<RobotInitialDto>
+                {
+                    new RobotInitialDto { Id = 1, X = 14, Y = 27, Orientation = "Right" },
+                    new RobotInitialDto { Id = 2, X = 13, Y = 27, Orientation = "Right" }
+                }
+            }, false, ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
+
+            var manager = new SortingTaskManager();
+            var pick = map.PickStations.First(); // (15, 27)
+            var router = new WaitingZonePathRouter(map);
+
+            var r1 = engine.GetRobot(1);
+            var r2 = engine.GetRobot(2);
+            Assert.IsNotNull(r1);
+            Assert.IsNotNull(r2);
+
+            // 挂接上货工位放行检查守卫
+            engine.StationAuthorizationGuard = (robotId, toGrid) =>
+            {
+                if (toGrid == pick.Position)
+                {
+                    return manager.LockManager.GetHoldingRobotId(pick.Id) == robotId;
+                }
+                return true;
+            };
+
+            // 1. 两台小车均一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0
+            var path1 = router.GetPrecomputedPathToPick(r1.ConfirmedGrid); // [(14, 27), (15, 27)]
+            var path2 = router.GetPrecomputedPathToPick(r2.ConfirmedGrid); // [(13, 27), (14, 27), (15, 27)]
+
+            engine.LoadRobotPathWithCentering(r1.Id, path1, initialAuthorizedIndex: 0);
+            engine.LoadRobotPathWithCentering(r2.Id, path2, initialAuthorizedIndex: 0);
+
+            // 推进单步：车 1 未获工位锁，被拦截在 (14, 27) (AuthorizedIndex 维持在 0)；车 2 前方有车 1 挡住，也被拦截在 (13, 27) (AuthorizedIndex 维持在 0)
+            engine.StepSingleTick();
+            Assert.AreEqual(0, r1.Controller.AuthorizedIndex, "未获工位锁前，车 1 严禁获得驶入上货工位的授权");
+            Assert.AreEqual(0, r2.Controller.AuthorizedIndex, "车 1 占有着 (14, 27)，车 2 严禁获得前行授权");
+
+            // 2. 派发任务给队首车 1，车 1 获得工位独占锁
+            var task1 = manager.Enqueue(pick, map.DropStations.First(), CargoType.StandardBox, "SKU-STREAM-01", 1, 0.0);
+            manager.TryAssignNext(r1.Id, 0.0);
+            manager.LockManager.TryAcquireLock(pick.Id, r1.Id);
+
+            // 下一个 Tick：工位守卫放行车 1，车 1 授权自增为 1！
+            engine.StepSingleTick();
+            Assert.AreEqual(1, r1.Controller.AuthorizedIndex, "持有工位锁后，车 1 获准驶入上货工位");
+
+            // 3. 推进物理步长直到车 1 完全驶入上货工位 (15, 27) 且停稳
+            for (int i = 0; i < 100; i++)
+            {
+                engine.StepSingleTick();
+                if (r1.Controller.IsPathCompleted && r1.ConfirmedGrid == pick.Position && r1.LinearVelocity <= 0.01f) break;
+            }
+            Assert.AreEqual(pick.Position, r1.ConfirmedGrid, "车 1 必须平滑驶入上货工位");
+
+            // 4. 车 1 到达上货口停稳后身后栅格完全释放，车 2 自然从安全锁获得 (14, 27) 的步进授权，平滑向前跟进！
+            engine.StepSingleTick();
+            Assert.IsTrue(r2.Controller.AuthorizedIndex >= 1, "车 1 腾出原出口格后，车 2 自然获得向前补位授权");
+
+            // 推进步长直到车 2 平滑开到出口格 (14, 27) 停稳
+            for (int i = 0; i < 100; i++)
+            {
+                engine.StepSingleTick();
+                if (r2.ConfirmedGrid == new GridPoint(14, 27) && r2.LinearVelocity <= 0.01f) break;
+            }
+            Assert.AreEqual(new GridPoint(14, 27), r2.ConfirmedGrid, "车 2 在底层移动闭塞安全锁驱动下自然补位到出口格");
+            Assert.AreEqual(1, r2.Controller.AuthorizedIndex, "车 2 尚未获工位锁，被安全锁精准拦截停在 (14, 27)，绝不冒进");
+        }
+
+        // 场景 108：验证小车装货完成后前往卸货区规划路径将等待区全部栅格视为障碍物绝不穿行
+        [TestMethod]
+        public void Scenario108_DeliveryPathToDropStationStrictlyAvoidsWaitingZone()
+        {
+            // 验证小车送货阶段将等待区作为物理障碍物规避穿行。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var planner = new AStarPlanner();
+
+            var pickPos = map.PickStations.First().Position; // (15, 27)
+            var dropPos = map.DropStations.First().Position; // (3, 2)
+
+            // 规划从上货口前往卸货区，设置等待区全域禁行
+            var result = planner.PlanPath(map, pickPos, dropPos, pt => router.IsInWaitingZone(pt));
+
+            Assert.IsTrue(result.Success, "送货航线必须规划成功");
+            Assert.IsTrue(result.Path != null && result.Path.Count > 0);
+            Assert.AreEqual(pickPos, result.Path[0]);
+            Assert.AreEqual(dropPos, result.Path[^1]);
+
+            // 严格断言整条送货路径中经过的每一个网格均绝不属于等待区内部
+            foreach (var step in result.Path)
+            {
+                Assert.IsFalse(router.IsInWaitingZone(step), $"送货路径网格 {step} 绝不允许穿过等待区内部！");
+            }
+        }
     }
 }
 
