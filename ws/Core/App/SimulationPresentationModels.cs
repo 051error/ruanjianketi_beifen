@@ -1,4 +1,6 @@
 using WarehouseGridSimulation.Core.Geometry;
+using WarehouseGridSimulation.Core.Planning;
+using WarehouseGridSimulation.Core.Tasks;
 
 namespace WarehouseGridSimulation.Core.App
 {
@@ -36,7 +38,11 @@ namespace WarehouseGridSimulation.Core.App
         long EngineGeneration,
         int RobotId,
         GridPoint Target,
-        bool Success);
+        bool Success,
+        NavigationIntent Intent,
+        long RequestId,
+        SortingNavigationFailureKind FailureKind = SortingNavigationFailureKind.None,
+        string FailureReason = null);
 
     /// <summary>
     /// 表示人工控制退出后完成新的栅格扫描确认事件。

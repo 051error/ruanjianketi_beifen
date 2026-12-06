@@ -4,6 +4,7 @@ using System.Linq;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Motion;
+using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Traffic;
 
 namespace WarehouseGridSimulation.Core.Robots
@@ -21,6 +22,7 @@ namespace WarehouseGridSimulation.Core.Robots
 
         private readonly List<SimulatedRobot> _robots = new List<SimulatedRobot>();
         private readonly Dictionary<int, long> _robotPathSessionVersions = new Dictionary<int, long>();
+        private readonly Dictionary<int, NavigationConstraint> _navigationConstraints = new Dictionary<int, NavigationConstraint>();
         private readonly HashSet<int> _manualOverrideRobotIds = new HashSet<int>();
         private readonly HashSet<int> _manualExitAwaitingConfirmationRobotIds = new HashSet<int>();
 
@@ -31,6 +33,7 @@ namespace WarehouseGridSimulation.Core.Robots
             if (robot == null) throw new ArgumentNullException(nameof(robot));
             _robots.Add(robot);
             _robotPathSessionVersions[robot.Id] = 0;
+            _navigationConstraints.Remove(robot.Id);
             trafficCoordinator?.ResetProgressWatchdog(robot.Id);
             reservationManager?.RegisterRobotInitialGrid(robot.Id, robot.GridPosition);
         }
@@ -58,6 +61,7 @@ namespace WarehouseGridSimulation.Core.Robots
             // 清空所有注册的机器人、运动控制器、路径会话版本及人工接管状态集合。
             _robots.Clear();
             _robotPathSessionVersions.Clear();
+            _navigationConstraints.Clear();
             _manualOverrideRobotIds.Clear();
             _manualExitAwaitingConfirmationRobotIds.Clear();
         }
@@ -70,6 +74,7 @@ namespace WarehouseGridSimulation.Core.Robots
             if (robot == null) return false;
             _robots.Remove(robot);
             _robotPathSessionVersions.Remove(robotId);
+            _navigationConstraints.Remove(robotId);
             _manualOverrideRobotIds.Remove(robotId);
             _manualExitAwaitingConfirmationRobotIds.Remove(robotId);
             return true;
@@ -87,6 +92,10 @@ namespace WarehouseGridSimulation.Core.Robots
             // 获取指定机器人关联的底层运动控制器实例。
             return GetRobot(robotId)?.Controller;
         }
+
+        public void SetNavigationConstraint(int robotId, NavigationConstraint constraint) { if (constraint == null) _navigationConstraints.Remove(robotId); else _navigationConstraints[robotId] = constraint; }
+
+        public NavigationConstraint GetNavigationConstraint(int robotId) => _navigationConstraints.TryGetValue(robotId, out var constraint) ? constraint : null;
 
         public long GetRobotPathSessionVersion(int robotId)
         {

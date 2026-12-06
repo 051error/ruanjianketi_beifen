@@ -97,6 +97,7 @@ namespace WarehouseGridSimulation.Skia.UI
             }
             _waitingRouter = null;
             _cachedRouterMap = null;
+            if (Mode == SimulationMode.Sorting) _app.Engine?.SortingCoordinator.SetEnabled(false);
             IsMultiNavigating = false;
             IsNavigatingPaused = false;
             TotalGoalsReached = 0;
@@ -267,7 +268,7 @@ namespace WarehouseGridSimulation.Skia.UI
             var map = _app.CurrentMap;
             if (map == null) return;
 
-            EnsureSortingTasksAvailable();
+            _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
             var router = GetWaitingRouter();
             var robots = _app.Robots;
 
@@ -416,7 +417,9 @@ namespace WarehouseGridSimulation.Skia.UI
             var selectedPlanner = planner ?? MultiAgentPlannerRegistry.Default;
             _activePlanner = selectedPlanner;
 
-            EnsureSortingTasksAvailable();
+            _app.Engine.SortingCoordinator.SetNavigationPlanner(selectedPlanner);
+            _app.Engine.SortingCoordinator.SetEnabled(true);
+            _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
 
             _app.SetDelayReleaseMode(ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
             IsMultiNavigating = true;
@@ -456,6 +459,7 @@ namespace WarehouseGridSimulation.Skia.UI
         public void HandleStopMultiNavigation()
         {
             // 停止当前多机导航并暂停物理推进。
+            if (Mode == SimulationMode.Sorting) _app.Engine?.SortingCoordinator.SetEnabled(false);
             IsMultiNavigating = false;
             IsNavigatingPaused = false;
             _lastSortingSimulationTime = null;
@@ -505,7 +509,8 @@ namespace WarehouseGridSimulation.Skia.UI
 
             if (Mode == SimulationMode.Sorting && _app.Engine != null)
             {
-                EnsureSortingTasksAvailable();
+                _app.Engine.SortingCoordinator.SetEnabled(true);
+                _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
                 double now = _app.Engine.SimulationTime;
                 float dt = 0f;
                 if (_lastSortingSimulationTime.HasValue)
@@ -518,34 +523,18 @@ namespace WarehouseGridSimulation.Skia.UI
                 }
                 _lastSortingSimulationTime = now;
 
-                var map = _app.CurrentMap;
                 var router = GetWaitingRouter();
-                var pickStation = map?.PickStations.FirstOrDefault();
 
+#if false
+                // Legacy sorting orchestration moved to SortingCoordinator.
                 // 1. 推进工位作业与停留计时 (2.0s 装货 / 2.0s 卸货，严格按物理时钟增量推进，若后台无新帧则不虚假累加)
                 foreach (var robot in _app.Engine.Robots)
                 {
-                    _app.SortingTaskManager.TickStationDwell(dt, robot, now);
-                    _app.SortingTaskManager.CheckStationExitAndReleaseLock(robot);
-
                     var currentTask = _app.SortingTaskManager.GetSnapshots()
                         .FirstOrDefault(s => s.AssignedRobotId == robot.Id && s.Status != SortingTaskStatus.Completed && s.Status != SortingTaskStatus.Failed);
 
                     if (currentTask != null)
                     {
-                        // 状态机双保险：若小车物理已到工位栅格且停稳，但任务状态尚未推进至作业状态，则保底推进
-                        if (currentTask.Status == SortingTaskStatus.MovingToPick &&
-                            robot.ConfirmedGrid == currentTask.PickPosition &&
-                            robot.LinearVelocity <= 0.01f)
-                        {
-                            _app.SortingTaskManager.Advance(currentTask.TaskId, SortingTaskStatus.Loading, now);
-                        }
-                        else if (currentTask.Status == SortingTaskStatus.MovingToDrop &&
-                                 robot.ConfirmedGrid == currentTask.DropPosition &&
-                                 robot.LinearVelocity <= 0.01f)
-                        {
-                            _app.SortingTaskManager.Advance(currentTask.TaskId, SortingTaskStatus.Unloading, now);
-                        }
 
                         // 续程进站保障：若小车处于前往上货状态但尚未到达上货口，且当前已无有效路径（例如补位单步已走完停稳），装载直达上货口的进站路径
                         if (currentTask.Status == SortingTaskStatus.MovingToPick &&
@@ -555,7 +544,7 @@ namespace WarehouseGridSimulation.Skia.UI
                             var pathToPick = router?.GetPrecomputedPathToPick(robot.ConfirmedGrid);
                             if (pathToPick != null && pathToPick.Count > 1)
                             {
-                                _app.Engine.LoadRobotPathWithCentering(robot.Id, pathToPick, initialAuthorizedIndex: 0);
+                                _app.Engine.LoadRobotPathWithCentering(robot.Id, pathToPick, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
                             }
                         }
 
@@ -569,28 +558,13 @@ namespace WarehouseGridSimulation.Skia.UI
                                     currentTask.DropPosition,
                                     _activePlanner ?? MultiAgentPlannerRegistry.Default,
                                     _app.Status.EngineGeneration,
-                                    customBlocked: pt => router != null && router.IsInWaitingZone(pt));
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // 若当前无活动任务，检查是否刚刚完成了卸货任务：切换为 MovingToWait 并清除待命标志
-                        if (robot.CurrentTaskId.HasValue)
-                        {
-                            var completedTask = _app.SortingTaskManager.GetSnapshots()
-                                .FirstOrDefault(s => s.TaskId == robot.CurrentTaskId.Value);
-                            if (completedTask != null && completedTask.Status == SortingTaskStatus.Completed && !robot.HasCargo)
-                            {
-                                robot.CurrentTaskId = null;
-                                robot.SortingStage = SortingTaskStatus.MovingToWait;
-                                robot.IsWaitingForTask = false;
+                                    new NavigationConstraint(NavigationIntent.MoveToDrop, router?.WaitingGrids));
                             }
                         }
                     }
                 }
 
-                if (router != null && pickStation != null)
+                SyncSortingDynamicTargets(router);
                 {
                     // 2. 针对空载、空闲且处于 MovingToWait 状态的小车：导航至等待区中距离上货口最近的空闲等待格
                     var idleExternalRobots = _app.Engine.Robots
@@ -614,7 +588,7 @@ namespace WarehouseGridSimulation.Skia.UI
                             _pendingWaitingPlanningRobots.Remove(robot.Id);
                             // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞安全排队推进)
                             var fixedPath = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
-                            _app.Engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0);
+                            _app.Engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
                             continue;
                         }
 
@@ -644,7 +618,7 @@ namespace WarehouseGridSimulation.Skia.UI
                                     targetGrid,
                                     _activePlanner ?? MultiAgentPlannerRegistry.Default,
                                     _app.Status.EngineGeneration,
-                                    customBlocked: pt => pt != targetGrid && router.IsOutboundCorridor(pt));
+                                    new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids));
                             }
                         }
                     }
@@ -680,7 +654,7 @@ namespace WarehouseGridSimulation.Skia.UI
                                 if (!candidateRobot.Controller.HasPath || candidateRobot.Controller.IsPathCompleted)
                                 {
                                     var fixedPath = router.GetPrecomputedPathToPick(candidateRobot.ConfirmedGrid);
-                                    _app.Engine.LoadRobotPathWithCentering(candidateRobot.Id, fixedPath, initialAuthorizedIndex: 0);
+                                    _app.Engine.LoadRobotPathWithCentering(candidateRobot.Id, fixedPath, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
                                 }
                                 LogSortingDispatchDiagnostic($"[分拣任务派发] 任务 #{newTask.TaskId} 已分配给队首机器人 #{candidateRobot.Id}，小车持锁自然驶入上货工位。");
                             }
@@ -692,6 +666,7 @@ namespace WarehouseGridSimulation.Skia.UI
                     }
                 }
 
+#endif
                 SyncSortingDynamicTargets(router);
             }
 
@@ -712,6 +687,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 return;
             }
             if (GetCompletedTasksCount() < Math.Min(_app.Robots.Count, MultiTargets.Count)) return;
+            if (Mode == SimulationMode.Sorting) _app.Engine?.SortingCoordinator.SetEnabled(false);
             IsMultiNavigating = false;
             IsNavigatingPaused = false;
             _navStopwatch.Stop();
@@ -878,13 +854,15 @@ namespace WarehouseGridSimulation.Skia.UI
                         _waitingReturnPlanningCooldownUntil.Remove(reached.RobotId);
                         // 小车到达等待区网格停稳，一次性装配直达上货工位的完整固定路径，初始授权为 0 (底层移动闭塞自然排队推进)
                         var fixedPath = router.GetPrecomputedPathToPick(simRobot.ConfirmedGrid);
-                        _app.Engine.LoadRobotPathWithCentering(simRobot.Id, fixedPath, initialAuthorizedIndex: 0);
+                        _app.Engine.LoadRobotPathWithCentering(simRobot.Id, fixedPath, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
                         return;
                     }
                 }
 
                 return;
             }
+
+            if (Mode == SimulationMode.Sorting) return;
 
             if (!IsEndlessMode) return;
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Linq;
 using System.Diagnostics;
 using System.Threading;
 
@@ -13,25 +14,35 @@ namespace WarehouseGridSimulation.Core.Planning
     /// 2. 入队新鲜度时效性控制 (Freshness TTL)，超时任务直接丢弃淘汰，避免计算过期任务；
     /// 3. 支持平滑停机与取消管理。
     /// </summary>
+    public enum PlanningWorkPriority
+    {
+        Low,
+        Normal,
+        High,
+        Critical
+    }
+
     public sealed class RcsPlanningDispatcher : IDisposable
     {
         private static readonly Lazy<RcsPlanningDispatcher> _defaultInstance = new Lazy<RcsPlanningDispatcher>(() => new RcsPlanningDispatcher());
         public static RcsPlanningDispatcher Default => _defaultInstance.Value;
 
-        private readonly BlockingCollection<PlanningWorkItem> _queue;
+        private readonly BlockingCollection<PlanningWorkItem>[] _queues;
         private readonly Thread[] _workerThreads;
         private readonly CancellationTokenSource _cts;
         private bool _isDisposed;
 
         public int WorkerCount => _workerThreads.Length;
-        public int PendingQueueCount => _queue.Count;
+        public int PendingQueueCount => _queues.Sum(queue => queue.Count);
 
         public RcsPlanningDispatcher(int? maxDegreeOfParallelism = null)
         {
             // 初始化专用路径规划调度管道并启动后台独立计算工作线程。
             // maxDegreeOfParallelism: 最大并发计算线程数，默认根据 CPU 核心数自适应。
             int workers = maxDegreeOfParallelism ?? Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
-            _queue = new BlockingCollection<PlanningWorkItem>(new ConcurrentQueue<PlanningWorkItem>());
+            _queues = Enum.GetValues<PlanningWorkPriority>()
+                .Select(_ => new BlockingCollection<PlanningWorkItem>(new ConcurrentQueue<PlanningWorkItem>()))
+                .ToArray();
             _cts = new CancellationTokenSource();
             _workerThreads = new Thread[workers];
 
@@ -51,7 +62,8 @@ namespace WarehouseGridSimulation.Core.Planning
         public bool EnqueuePlanningTask(
             Action work,
             Action onExpired = null,
-            double maxQueueWaitMilliseconds = 250.0)
+            double maxQueueWaitMilliseconds = 250.0,
+            PlanningWorkPriority priority = PlanningWorkPriority.Normal)
         {
             // 将规划任务排入专用管道并附加入队时效性约束。
             // work: 待执行的路径规划计算逻辑; onExpired: 排队超时未得到计算时的丢弃回调; maxQueueWaitMilliseconds: 最大排队新鲜度容忍毫秒数。
@@ -64,7 +76,7 @@ namespace WarehouseGridSimulation.Core.Planning
             var item = new PlanningWorkItem(work, onExpired, maxQueueWaitMilliseconds);
             try
             {
-                return _queue.TryAdd(item);
+                return _queues[(int)priority].TryAdd(item);
             }
             catch (InvalidOperationException)
             {
@@ -79,9 +91,10 @@ namespace WarehouseGridSimulation.Core.Planning
             // ct: 线程取消通知令牌。
             while (!ct.IsCancellationRequested)
             {
+                PlanningWorkItem item = null;
                 try
                 {
-                    if (!_queue.TryTake(out var item, 100, ct))
+                    if (!TryTakeNext(out item, ct))
                     {
                         continue;
                     }
@@ -100,9 +113,21 @@ namespace WarehouseGridSimulation.Core.Planning
                 }
                 catch
                 {
-                    // 保证单个规划计算异常不会导致工作线程崩溃退出
+                    // Treat a worker exception as a failed request so callers can release pending state.
+                    item?.OnExpired?.Invoke();
                 }
             }
+        }
+
+        private bool TryTakeNext(out PlanningWorkItem item, CancellationToken ct)
+        {
+            // Dequeues the highest-priority waiting work item before checking lower-priority queues.
+            // item: Receives the selected work item; ct: Cancellation token for worker shutdown.
+            for (int priority = (int)PlanningWorkPriority.Critical; priority >= (int)PlanningWorkPriority.Low; priority--)
+            {
+                if (_queues[priority].TryTake(out item, 0, ct)) return true;
+            }
+            return _queues[(int)PlanningWorkPriority.Normal].TryTake(out item, 100, ct);
         }
 
         public void Dispose()
@@ -114,7 +139,7 @@ namespace WarehouseGridSimulation.Core.Planning
             try
             {
                 _cts.Cancel();
-                _queue.CompleteAdding();
+                foreach (var queue in _queues) queue.CompleteAdding();
                 foreach (var thread in _workerThreads)
                 {
                     if (thread != null && thread.IsAlive)
@@ -130,7 +155,7 @@ namespace WarehouseGridSimulation.Core.Planning
             finally
             {
                 _cts.Dispose();
-                _queue.Dispose();
+                foreach (var queue in _queues) queue.Dispose();
             }
         }
 

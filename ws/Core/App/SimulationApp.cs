@@ -25,7 +25,7 @@ namespace WarehouseGridSimulation.Core.App
 
         public SimulationSessionManager SessionManager { get; } = new SimulationSessionManager();
         public FleetCoordinationService CoordinationService { get; } = new FleetCoordinationService();
-        public ISortingTaskManager SortingTaskManager { get; } = new SortingTaskManager();
+        public ISortingTaskManager SortingTaskManager => _engine?.SortingTaskManager;
 
         public SimulationEngine Engine => _engine;
         public GridMap CurrentMap => _engine?.Map;
@@ -74,6 +74,7 @@ namespace WarehouseGridSimulation.Core.App
             _engine.SnapshotPublished += OnSnapshotPublished;
             _engine.LogEmitted += OnLogEmitted;
             _engine.RobotDestinationReached += OnRobotDestinationReached;
+            _engine.SortingCoordinator.NavigationRequested += OnSortingNavigationRequested;
             _engine.ManualOverrideExitConfirmed += OnManualOverrideExitConfirmed;
             _engine.PublishSnapshot();
         }
@@ -90,6 +91,69 @@ namespace WarehouseGridSimulation.Core.App
             // 将引擎日志事件转发给应用层订阅者。
             // message: 引擎生成的日志文本。
             LogEmitted?.Invoke(message);
+        }
+
+        private void OnSortingNavigationRequested(SortingNavigationRequest request)
+        {
+            // Requests asynchronous navigation for a core sorting queue decision.
+            // request: Immutable return-to-waiting navigation instruction from the sorting coordinator.
+            if (!StartMultiRobotNavigationForRobot(
+                request.RobotId,
+                request.Target,
+                request.Planner,
+                _engineGeneration,
+                request.Constraint,
+                completed => EnqueueSortingNavigationResult(completed),
+                () => EnqueueSortingPlanningStarted(request.RobotId, request.RequestId, _engineGeneration),
+                request.Constraint.Intent,
+                request.RequestId))
+            {
+                _engine?.EnqueueCommand(() => _engine?.SortingCoordinator.ReportNavigationResult(request.RobotId, request.RequestId, false));
+            }
+        }
+
+        private void EnqueueSortingPlanningStarted(int robotId, long requestId, long expectedGeneration)
+        {
+            // Queues the planning-start state transition for mutation on the physical simulation thread.
+            // robotId: Robot whose return-path planning started; expectedGeneration: Engine generation captured by the request.
+            var engine = _engine;
+            if (engine == null || expectedGeneration != _engineGeneration) return;
+            engine.EnqueueCommand(() =>
+            {
+                if (ReferenceEquals(engine, _engine) && expectedGeneration == _engineGeneration)
+                {
+                    engine.SortingCoordinator.MarkPlanningStarted(robotId, requestId);
+                }
+            });
+        }
+
+        private void EnqueueSortingNavigationResult(RobotPathPlanningCompletedEvent completed)
+        {
+            // Queues a sorting path result for mutation on the engine's physical simulation thread.
+            // completed: Immutable planning result that must update coordinator state safely.
+            var engine = _engine;
+            if (engine == null || completed.EngineGeneration != _engineGeneration) return;
+            engine.EnqueueCommand(() =>
+            {
+                if (!ReferenceEquals(engine, _engine) || completed.EngineGeneration != _engineGeneration) return;
+                var diagnostic = engine.SortingCoordinator.GetReturnNavigationDiagnostic(completed.RobotId);
+                double elapsedMilliseconds = diagnostic.RequestedWallClockTimeSeconds > 0
+                    ? (System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency - diagnostic.RequestedWallClockTimeSeconds) * 1000.0
+                    : 0.0;
+                engine.SortingCoordinator.ReportNavigationResult(completed.RobotId, completed.RequestId, completed.Success);
+                string navigationLabel = completed.Intent == NavigationIntent.MoveToDrop ? "送货" : "返航";
+                engine.Log(completed.Success
+                    ? $"[{navigationLabel}规划完成] 机器人 #{completed.RobotId}: 目标 {completed.Target}，耗时 {elapsedMilliseconds:F0}ms。"
+                    : $"[{navigationLabel}规划失败] 机器人 #{completed.RobotId}: 目标 {completed.Target}，耗时 {elapsedMilliseconds:F0}ms，类别: {completed.FailureKind}，原因: {completed.FailureReason ?? "未知"}。");
+            });
+        }
+
+        private void ReportPathPlanningCompleted(RobotPathPlanningCompletedEvent completed, NavigationConstraint constraint, Action<RobotPathPlanningCompletedEvent> onCompleted)
+        {
+            // Publishes a completed path request and invokes any request-scoped completion callback.
+            // completed: Immutable path-planning result; constraint: Constraint attached to the original request; onCompleted: Optional request-scoped completion callback.
+            onCompleted?.Invoke(completed);
+            RobotPathPlanningCompleted?.Invoke(completed);
         }
 
         private void OnRobotDestinationReached(SimulatedRobot robot, GridPoint reachedGrid)
@@ -334,7 +398,7 @@ namespace WarehouseGridSimulation.Core.App
             return CoordinationService.QueueRobotPath(robotId, path, expectedGeneration, expectedPathSessionVersion, _engine, _engineGeneration, onApplied);
         }
 
-        public bool StartMultiRobotNavigationForRobot(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration, Func<GridPoint, bool> customBlocked = null)
+        public bool StartMultiRobotNavigationForRobot(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration, NavigationConstraint constraint = null, Action<RobotPathPlanningCompletedEvent> onCompleted = null, Action onPlanningStarted = null, NavigationIntent intent = NavigationIntent.Normal, long requestId = 0)
         {
             // 在后台规划指定机器人的无尽模式后续航段。
             // robotId: 目标机器人编号；target: 下一个目标栅格；planner: 选用的多智能体规划器；expectedGeneration: 规划请求所属的引擎代次; customBlocked: 可选的自定义禁行过滤器。
@@ -346,8 +410,11 @@ namespace WarehouseGridSimulation.Core.App
                 _engine,
                 _engineGeneration,
                 CurrentMap,
-                evt => RobotPathPlanningCompleted?.Invoke(evt),
-                customBlocked);
+                evt => ReportPathPlanningCompleted(evt, constraint, onCompleted),
+                constraint,
+                onPlanningStarted,
+                intent,
+                requestId);
         }
 
         public bool RequestRecoveryPathToTarget(int robotId, GridPoint target, IMultiAgentPathPlanner planner, long expectedGeneration)

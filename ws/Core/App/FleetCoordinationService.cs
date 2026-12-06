@@ -7,6 +7,7 @@ using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
 using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Traffic;
+using WarehouseGridSimulation.Core.Tasks;
 
 namespace WarehouseGridSimulation.Core.App
 {
@@ -56,7 +57,8 @@ namespace WarehouseGridSimulation.Core.App
             long expectedPathSessionVersion,
             SimulationEngine engine,
             long currentEngineGeneration,
-            Action<bool> onApplied = null)
+            Action<bool> onApplied = null,
+            NavigationConstraint constraint = null)
         {
             // 将新路径安全排入指定引擎会话和路径版本的命令队列。
             // robotId: 目标机器人编号; path: 待装载路径; expectedGeneration: 发起规划时捕获的引擎代次; expectedPathSessionVersion: 发起规划时捕获的路径会话版本; currentEngineGeneration: 当前引擎代次; onApplied: 路径装载完成的回调。
@@ -87,18 +89,18 @@ namespace WarehouseGridSimulation.Core.App
                     return;
                 }
 
-                // 时效性核验 2：若路径包含后续前进节点，核验第一步前进目标当前是否已被其他车实际占领
+                // The traffic coordinator safely queues movement behind occupied first steps; only collided obstacles reject loading.
                 if (path.Count > 1)
                 {
                     var nextStep = path[1];
-                    if (capturedEngine.ReservationManager.OccupiedGrids.TryGetValue(nextStep, out int occ) && occ != robotId)
+                    if (capturedEngine.ReservationManager.OccupiedGrids.TryGetValue(nextStep, out int occ) && occ != robotId && capturedEngine.GetRobot(occ)?.HasCollided == true)
                     {
                         onApplied?.Invoke(false);
                         return;
                     }
                 }
 
-                bool loaded = capturedEngine.LoadRobotPathWithCentering(robotId, path, 0);
+                bool loaded = capturedEngine.LoadRobotPathWithCentering(robotId, path, 0, constraint);
                 onApplied?.Invoke(loaded);
             });
             return true;
@@ -113,7 +115,10 @@ namespace WarehouseGridSimulation.Core.App
             long currentEngineGeneration,
             GridMap currentMap,
             Action<RobotPathPlanningCompletedEvent> onCompleted,
-            Func<GridPoint, bool> customBlocked = null)
+            NavigationConstraint constraint = null,
+            Action onPlanningStarted = null,
+            NavigationIntent intent = NavigationIntent.Normal,
+            long requestId = 0)
         {
             // 在后台规划指定机器人的无尽模式后续航段。
             // target: 下一个目标栅格; onCompleted: 异步规划完成回调; customBlocked: 可选的自定义动态障碍或单向通道禁行过滤器。
@@ -123,11 +128,12 @@ namespace WarehouseGridSimulation.Core.App
             if (robot == null) return false;
             long pathSessionVersion = capturedEngine.GetRobotPathSessionVersion(robotId);
             var startGrid = robot.ConfirmedGrid;
-            var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
+            var dynamicObstacles = GetNonCooperativeObstacleGrids(capturedEngine, robotId);
             var map = currentMap;
             RcsPlanningDispatcher.Default.EnqueuePlanningTask(
                 work: () =>
                 {
+                    onPlanningStarted?.Invoke();
                     var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
                     {
                         TimeoutMilliseconds = 2000,
@@ -137,24 +143,41 @@ namespace WarehouseGridSimulation.Core.App
                         {
                             if (point == target) return false;
                             if (dynamicObstacles.Contains(point)) return true;
-                            return customBlocked != null && customBlocked(point);
+                            return constraint != null && constraint.IsForbidden(point);
                         }
                     });
                     if (result.Success && result.AgentPaths?.Count > 0)
                     {
-                        QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded)));
+                        QueueRobotPath(robotId, result.AgentPaths[0], expectedGeneration, pathSessionVersion, capturedEngine, currentEngineGeneration, loaded => onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, loaded, intent, requestId, loaded ? SortingNavigationFailureKind.None : SortingNavigationFailureKind.PathLoadRejected, loaded ? null : "Path load rejected.")), constraint);
                     }
                     else
                     {
-                        onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false));
+                        onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false, intent, requestId, result.IsTimeout ? SortingNavigationFailureKind.PlannerTimedOut : SortingNavigationFailureKind.PlannerFailed, result.Message));
                     }
                 },
                 onExpired: () =>
                 {
-                    onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false));
+                    onCompleted?.Invoke(new RobotPathPlanningCompletedEvent(expectedGeneration, robotId, target, false, intent, requestId, SortingNavigationFailureKind.QueueExpired, "Planning queue expired."));
                 },
-                maxQueueWaitMilliseconds: 10000.0);
+                maxQueueWaitMilliseconds: 10000.0,
+                priority: intent == NavigationIntent.MoveToDrop ? PlanningWorkPriority.High : PlanningWorkPriority.Normal);
             return true;
+        }
+
+        private static HashSet<GridPoint> GetNonCooperativeObstacleGrids(SimulationEngine engine, int replanningRobotId)
+        {
+            // Returns only robots that cannot cooperate with normal traffic as permanent planning obstacles.
+            // engine: Current simulation engine; replanningRobotId: Robot whose route is being planned.
+            var blocked = new HashSet<GridPoint>();
+            foreach (var robot in engine.Robots)
+            {
+                if (robot.Id == replanningRobotId) continue;
+                if (robot.HasCollided || engine.IsManualOverrideActive(robot.Id) || engine.IsManualExitAwaitingConfirmation(robot.Id))
+                {
+                    blocked.Add(robot.ConfirmedGrid);
+                }
+            }
+            return blocked;
         }
 
         public bool RequestRecoveryPathToTarget(
@@ -165,7 +188,8 @@ namespace WarehouseGridSimulation.Core.App
             SimulationEngine engine,
             long currentEngineGeneration,
             GridMap currentMap,
-            Action<RobotRecoveryPlanningCompletedEvent> onCompleted)
+            Action<RobotRecoveryPlanningCompletedEvent> onCompleted,
+            Action onPlanningStarted = null)
         {
             // 为完成手动退出确认的单台小车异步恢复至原目标路径。
             var capturedEngine = engine;
@@ -175,11 +199,12 @@ namespace WarehouseGridSimulation.Core.App
             if (robot == null) return false;
             long pathSessionVersion = capturedEngine.GetRobotPathSessionVersion(robotId);
             var startGrid = robot.ConfirmedGrid;
-            var dynamicObstacles = capturedEngine.GetDynamicObstaclesForReplanning(robotId);
+            var dynamicObstacles = GetNonCooperativeObstacleGrids(capturedEngine, robotId);
             var map = currentMap;
             RcsPlanningDispatcher.Default.EnqueuePlanningTask(
                 work: () =>
                 {
+                    onPlanningStarted?.Invoke();
                     var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
                     {
                         TimeoutMilliseconds = 1500,
@@ -200,7 +225,8 @@ namespace WarehouseGridSimulation.Core.App
                 {
                     onCompleted?.Invoke(new RobotRecoveryPlanningCompletedEvent(expectedGeneration, robotId, target, false));
                 },
-                maxQueueWaitMilliseconds: 10000.0);
+                maxQueueWaitMilliseconds: 10000.0,
+                priority: PlanningWorkPriority.Critical);
             return true;
         }
 

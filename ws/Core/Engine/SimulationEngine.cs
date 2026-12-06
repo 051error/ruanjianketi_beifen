@@ -25,6 +25,8 @@ namespace WarehouseGridSimulation.Core.Engine
         public SimulationConfig Config { get; }
         public GridMap Map { get; private set; }
         public TaskManager TaskManager { get; }
+        public ISortingTaskManager SortingTaskManager { get; }
+        public ISortingCoordinator SortingCoordinator { get; }
         public IPathPlanner PathPlanner { get; set; }
         public IMultiAgentPathPlanner MultiAgentPathPlanner { get; set; }
         public GridReservationManager ReservationManager { get; }
@@ -72,6 +74,8 @@ namespace WarehouseGridSimulation.Core.Engine
             Config = config ?? new SimulationConfig();
             Map = map ?? throw new ArgumentNullException(nameof(map));
             TaskManager = new TaskManager();
+            SortingTaskManager = new SortingTaskManager();
+            SortingCoordinator = new SortingCoordinator(SortingTaskManager);
             PathPlanner = new AStarPlanner();
             MultiAgentPathPlanner = new MultiAgentPathPlanner();
             ReservationManager = new GridReservationManager
@@ -170,6 +174,19 @@ namespace WarehouseGridSimulation.Core.Engine
             }
         }
 
+        public void SetNavigationConstraint(int robotId, NavigationConstraint constraint) => RobotManager.SetNavigationConstraint(robotId, constraint);
+
+        public NavigationConstraint GetNavigationConstraint(int robotId) => RobotManager.GetNavigationConstraint(robotId);
+
+        public bool IsNavigationGridAllowed(int robotId, GridPoint toGrid)
+        {
+            // Validates session-specific route restrictions before granting a grid authorization.
+            // robotId: Robot requesting authorization; toGrid: Candidate grid to enter.
+            var constraint = GetNavigationConstraint(robotId);
+            if (constraint != null && constraint.IsForbidden(toGrid)) return false;
+            return StationAuthorizationGuard == null || StationAuthorizationGuard(robotId, toGrid);
+        }
+
         public void ResetDeadlockCheckTime()
         {
             // 重置死锁检测时钟为当前仿真时间。
@@ -206,11 +223,11 @@ namespace WarehouseGridSimulation.Core.Engine
             }
         }
 
-        public bool LoadRobotPathWithCentering(int robotId, IReadOnlyList<GridPoint> path, int? initialAuthorizedIndex = null)
+        public bool LoadRobotPathWithCentering(int robotId, IReadOnlyList<GridPoint> path, int? initialAuthorizedIndex = null, NavigationConstraint constraint = null)
         {
             // 为机器人统一装载导航路径并根据当前物理坐标执行偏位几何中心归正对齐。
             // initialAuthorizedIndex: 可选的初始授权步数索引。
-            return NavigationService.LoadRobotPathWithCentering(robotId, path, initialAuthorizedIndex, this);
+            return NavigationService.LoadRobotPathWithCentering(robotId, path, initialAuthorizedIndex, this, constraint);
         }
 
         public NavigationResult NavigateRobot(int robotId, GridPoint target, IPathPlanner customPlanner = null)
@@ -560,7 +577,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 4：处理交通预约授权
             if (!IsNavigationPaused)
             {
-                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt, SimulationTime, Log, StationAuthorizationGuard);
+                TrafficCoordinator.UpdateLookaheadAuthorizations(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, dt, SimulationTime, Log, (robotId, toGrid) => IsNavigationGridAllowed(robotId, toGrid));
 
                 // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
                 TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
@@ -579,6 +596,13 @@ namespace WarehouseGridSimulation.Core.Engine
             }
 
             // 步骤 5：生成机器人基础指令 (仅在拥有活动导航路径时由控制器下发指令，否则保留外部直接下发的手动控制信号)
+            if (SortingCoordinator.IsEnabled)
+            {
+                SortingCoordinator.EnsurePendingTasks(this, Math.Max(5, Robots.Count));
+                SortingCoordinator.Tick(dt, SimulationTime, Robots);
+                SortingCoordinator.UpdateWaitingQueue(this);
+                SortingCoordinator.DispatchQueueHead(this);
+            }
             foreach (var robot in Robots)
             {
                 if (RobotManager.ManualOverrideRobotIds.Contains(robot.Id)) continue;

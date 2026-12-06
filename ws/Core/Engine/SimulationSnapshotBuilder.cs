@@ -38,6 +38,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     }
                 }
 
+                var returnDiagnostic = engine.SortingCoordinator.GetReturnNavigationDiagnostic(r.Id);
                 if (engine.TrafficCoordinator.TryGetAuthorizationFailure(r.Id, out var diagnostic)) { failureReason = diagnostic.Reason; blockingId ??= diagnostic.BlockingRobotId; } return new RobotSnapshot { Id = r.Id,
                     Position = r.Position,
                     PreviousPosition = r.PreviousPosition,
@@ -51,6 +52,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     MotionState = r.MotionState,
                     HasCargo = r.HasCargo,
                     IsWaitingForTask = r.IsWaitingForTask,
+                    SortingStage = r.SortingStage,
                     CurrentTaskId = r.CurrentTaskId,
                     HasCollided = r.HasCollided,
                     CurrentPath = mc?.CurrentPath?.ToList() ?? new List<GridPoint>(),
@@ -61,7 +63,14 @@ namespace WarehouseGridSimulation.Core.Engine
                     WaitTimeSeconds = engine.ReservationManager.GetRobotWaitTime(r.Id),
                     BatteryPercentage = r.BatteryPercentage,
                     BlockingRobotId = blockingId,
-                    AuthorizationFailureReason = failureReason
+                    AuthorizationFailureReason = failureReason,
+                    ReturnNavigationState = returnDiagnostic.State,
+                    PendingReturnTarget = returnDiagnostic.Target,
+                    ReturnRequestSimulationTime = returnDiagnostic.RequestedSimulationTime,
+                    ReturnRequestWallClockTimeSeconds = returnDiagnostic.RequestedWallClockTimeSeconds,
+                    ReturnAttemptCount = returnDiagnostic.AttemptCount,
+                    ReturnPlanningQueueDepth = returnDiagnostic.PlanningQueueDepth,
+                    ReturnNavigationFailureReason = returnDiagnostic.LastFailureReason
                 };
             }).ToList();
 

@@ -90,6 +90,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                 var r = engine.GetRobot(robotId);
                 var mc = engine.GetMotionController(robotId);
                 if (r == null || mc == null || !mc.HasPath || mc.CurrentPath.Count == 0) continue;
+                var navigationConstraint = engine.GetNavigationConstraint(robotId);
+                if (navigationConstraint?.Intent == NavigationIntent.ReturnToWaiting) continue;
 
                 // 处于等待区内的小车严禁执行自主绕障重规划
                 if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == r.ConfirmedGrid)) continue;
@@ -99,6 +101,10 @@ namespace WarehouseGridSimulation.Core.Traffic
 
                 // 仅将参与阻塞或停滞的其他小车实际网格作为障碍物，绝不虚假膨胀封死侧向逃逸旁路
                 var blockedByOthers = new HashSet<GridPoint>(GetImpassableGrids(engine, robotId));
+                if (navigationConstraint != null)
+                {
+                    blockedByOthers.UnionWith(navigationConstraint.ForbiddenGrids);
+                }
                 foreach (int otherId in candidateRobotIds)
                 {
                     if (otherId != robotId)
@@ -139,7 +145,7 @@ namespace WarehouseGridSimulation.Core.Traffic
 
                 if (path != null && path.Count > 1)
                 {
-                    engine.LoadRobotPathWithCentering(robotId, path, 0);
+                    engine.LoadRobotPathWithCentering(robotId, path, 0, navigationConstraint);
                     engine.DeadlockManager.Reset();
                     engine.ResetDeadlockCheckTime();
                     bool isStationaryBlocked = report.StationaryBlockedAgents != null && report.StationaryBlockedAgents.Contains(robotId);
@@ -180,7 +186,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (victimId > 0 && engine.PathPlanner != null)
                 {
                     var victimRobot = engine.GetRobot(victimId);
-                    if (victimRobot != null && engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == victimRobot.ConfirmedGrid)) continue;
+                    if (victimRobot != null && engine.GetNavigationConstraint(victimId)?.Intent == NavigationIntent.ReturnToWaiting) continue;
                     var victimMc = engine.GetMotionController(victimId);
                     if (victimRobot != null && victimMc != null && victimMc.HasPath && victimMc.CurrentPath.Count > 0)
                     {
@@ -227,6 +233,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             var replanRobots = new List<SimulatedRobot>();
             foreach (int rId in involvedRobotIds)
             {
+                if (engine.GetNavigationConstraint(rId) != null) continue;
                 var r = engine.GetRobot(rId);
                 var mc = engine.GetMotionController(rId);
                 if (r != null && mc != null && mc.HasPath && mc.CurrentPath.Count > 0)
@@ -336,6 +343,11 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             foreach (var r in engine.Robots)
             {
+                if (engine.GetNavigationConstraint(r.Id) != null)
+                {
+                    parkedObstacles.Add(r.ConfirmedGrid);
+                    continue;
+                }
                 var mc = engine.GetMotionController(r.Id);
                 bool isEnRoute = mc != null && mc.HasPath && !mc.IsPathCompleted && mc.CurrentPath.Count > 0;
 

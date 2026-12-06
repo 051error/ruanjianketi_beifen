@@ -20,14 +20,19 @@ namespace WarehouseGridSimulation.Core.Planning
             int robotId,
             IReadOnlyList<GridPoint> path,
             int? initialAuthorizedIndex,
-            SimulationEngine engine)
+            SimulationEngine engine,
+            NavigationConstraint constraint = null)
         {
             // 为机器人装载导航路径并根据当前物理坐标执行偏位几何中心归正对齐。
             // robotId: 目标机器人全局唯一编号; path: 规划下发的离散路径栅格序列; initialAuthorizedIndex: 可选的初始授权步数索引; engine: 当前仿真引擎实例。
             if (path == null || path.Count == 0 || engine == null) return false;
+            var activeConstraint = constraint;
+            if (activeConstraint != null && path.Skip(1).Any(activeConstraint.IsForbidden)) return false;
             if (engine.RobotManager.IsManualOverrideActive(robotId) || engine.RobotManager.IsManualExitAwaitingConfirmation(robotId)) return false;
 
             engine.RobotManager.AdvanceRobotPathSessionVersion(robotId);
+            engine.SetNavigationConstraint(robotId, null);
+            if (constraint != null) engine.SetNavigationConstraint(robotId, constraint);
 
             var robot = engine.GetRobot(robotId);
             var controller = engine.GetMotionController(robotId);
@@ -175,6 +180,7 @@ namespace WarehouseGridSimulation.Core.Planning
             controller?.ClearPath();
 
             engine.ReservationManager.ReleaseRobotReservations(robotId, robot.ConfirmedGrid);
+            engine.SetNavigationConstraint(robotId, null);
             robot.ExecuteCommand(RobotCommand.Brake());
             engine.PublishSnapshot();
             return true;
@@ -215,10 +221,11 @@ namespace WarehouseGridSimulation.Core.Planning
             if (originalGoal.HasValue && originalGoal.Value != robot.ConfirmedGrid && engine.PathPlanner != null && engine.Map != null)
             {
                 var dynamicObstacles = engine.GetDynamicObstaclesForReplanning(robotId);
-                var planResult = engine.PathPlanner.PlanPath(engine.Map, robot.ConfirmedGrid, originalGoal.Value, pt => pt != originalGoal.Value && dynamicObstacles.Contains(pt));
+                var constraint = engine.GetNavigationConstraint(robotId);
+                var planResult = engine.PathPlanner.PlanPath(engine.Map, robot.ConfirmedGrid, originalGoal.Value, pt => pt != originalGoal.Value && (dynamicObstacles.Contains(pt) || (constraint != null && constraint.IsForbidden(pt))));
                 if (planResult.Success && planResult.Path != null && planResult.Path.Count > 0)
                 {
-                    LoadRobotPathWithCentering(robotId, planResult.Path, 0, engine);
+                    LoadRobotPathWithCentering(robotId, planResult.Path, 0, engine, constraint);
                     return;
                 }
             }

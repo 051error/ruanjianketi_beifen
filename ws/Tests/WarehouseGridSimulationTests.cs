@@ -2503,7 +2503,7 @@ namespace WarehouseGridSimulation.Tests
             bool applied2 = false;
             service.QueueRobotPath(1, new[] { new GridPoint(1, 1), new GridPoint(2, 1) }, gen, ver1, engine, gen, ok => applied2 = ok);
             engine.ProcessPendingCommands();
-            Assert.IsFalse(applied2, "第一步前进网格已被他车实际占有时，门禁必须拒绝装载以防全速追尾");
+            Assert.IsTrue(applied2, "首步被正常在途机器人占用时，路径应安全装载并由交通授权等待放行");
         }
 
         // 场景 63：验证停稳状态下对微过冲小车安全解脱推进节点杜绝站桩死锁
@@ -4249,7 +4249,361 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(1, r2.Controller.AuthorizedIndex, "车 2 尚未获工位锁，被安全锁精准拦截停在 (14, 27)，绝不冒进");
         }
 
-        // 场景 108：验证小车装货完成后前往卸货区规划路径将等待区全部栅格视为障碍物绝不穿行
+        // 场景 111：验证返航结束后上货路径会明确替换返航约束。
+        [TestMethod]
+        public void Scenario111_MoveToPickPathReplacesReturnConstraint()
+        {
+            // 验证到达等待区后的出站路径能覆盖旧返航禁行约束。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var engine = new SimulationEngine(map);
+            var robot = new SimulatedRobot(1, new GridPoint(14, 27), 0f, map.CellSizeMeters);
+            engine.AddRobot(robot);
+
+            var returnConstraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids);
+            engine.SetNavigationConstraint(robot.Id, returnConstraint);
+            var moveToPick = new NavigationConstraint(NavigationIntent.MoveToPick);
+            var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
+
+            bool loaded = engine.LoadRobotPathWithCentering(robot.Id, path, initialAuthorizedIndex: 0, constraint: moveToPick);
+
+            Assert.IsTrue(loaded, "等待区出站路径必须覆盖旧返航约束并成功加载");
+            Assert.AreEqual(NavigationIntent.MoveToPick, engine.GetNavigationConstraint(robot.Id).Intent, "出站路径必须将导航意图切换为 MoveToPick");
+            Assert.IsFalse(engine.GetNavigationConstraint(robot.Id).IsForbidden(router.PickGrid), "MoveToPick 阶段必须允许进入上货口");
+        }
+
+        // 场景 112：验证普通新路径不会隐式继承旧返航约束。
+        [TestMethod]
+        public void Scenario112_UnconstrainedPathClearsPreviousReturnConstraint()
+        {
+            // 验证未指定约束的新路径将清除旧路径的返航禁行规则。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var engine = new SimulationEngine(map);
+            var robot = new SimulatedRobot(1, new GridPoint(14, 27), 0f, map.CellSizeMeters);
+            engine.AddRobot(robot);
+
+            engine.SetNavigationConstraint(robot.Id, new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids));
+            bool loaded = engine.LoadRobotPathWithCentering(robot.Id, router.GetPrecomputedPathToPick(robot.ConfirmedGrid), initialAuthorizedIndex: 0);
+
+            Assert.IsTrue(loaded, "普通新路径不得隐式继承返航禁行约束");
+            Assert.IsNull(engine.GetNavigationConstraint(robot.Id), "未指定约束的新路径必须清除旧返航约束");
+        }
+
+
+        [TestMethod]
+        public void Scenario109_ReturnToWaitingConstraintBlocksOutboundCorridorAuthorization()
+        {
+            // 验证返航约束同时限制路径会话与最终逐格交通授权。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var engine = new SimulationEngine(map);
+            var robot = new SimulatedRobot(1, new GridPoint(15, 26), 0f, map.CellSizeMeters);
+            engine.AddRobot(robot);
+
+            var constraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids);
+            bool loaded = engine.LoadRobotPathWithCentering(
+                robot.Id,
+                new List<GridPoint> { new GridPoint(15, 26), router.PickGrid },
+                initialAuthorizedIndex: 0,
+                constraint: constraint);
+
+            Assert.IsFalse(loaded, "返航约束必须拒绝加载穿过出站走廊的错误路径");
+            Assert.IsTrue(constraint.IsForbidden(router.PickGrid), "返航约束必须将上货口标记为禁行格");
+            Assert.IsNull(engine.GetNavigationConstraint(robot.Id), "被拒绝的错误路径不得覆盖当前导航约束");
+        }
+
+        // 场景 110：验证碰撞恢复重规划继承返航禁行走廊约束。
+        [TestMethod]
+        public void Scenario110_CollisionRecoveryRetainsReturnToWaitingConstraint()
+        {
+            // 验证碰撞恢复后的返航路径绝不穿越上货口及出站咽喉。
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var router = new WaitingZonePathRouter(map);
+            var engine = new SimulationEngine(map);
+            var start = map.DropStations.First().Position;
+            var target = router.EntryGrid;
+            var robot = new SimulatedRobot(1, start, 0f, map.CellSizeMeters);
+            engine.AddRobot(robot);
+
+            var constraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids);
+            engine.LoadRobotPathWithCentering(robot.Id, new List<GridPoint> { start, target }, initialAuthorizedIndex: 0, constraint: constraint);
+            engine.NavigationService.HandleCollisionStopAndRecovery(robot.Id, engine);
+
+            foreach (var step in robot.Controller.CurrentPath)
+            {
+                Assert.IsFalse(router.IsOutboundCorridor(step), $"碰撞恢复后的返航路径不得穿过出站走廊 {step}");
+            }
+            Assert.AreEqual(NavigationIntent.ReturnToWaiting, engine.GetNavigationConstraint(robot.Id).Intent, "碰撞恢复后必须继承返航导航意图");
+        }
+
+
+        [TestMethod]
+        public void Scenario113_SortingReturnReportsNoAvailableWaitingGrid()
+        {
+            // Verifies a completed robot reports a full waiting zone instead of silently remaining at a drop station.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var router = new WaitingZonePathRouter(map);
+            var returningRobot = new SimulatedRobot(1, map.DropStations.First().Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                HasCargo = false,
+                CurrentTaskId = null
+            };
+            var occupiedRobots = router.WaitingGrids
+                .Select((grid, index) => new SimulatedRobot(index + 2, grid, 0f, map.CellSizeMeters))
+                .ToList();
+            occupiedRobots.Insert(0, returningRobot);
+            engine.SetRobots(occupiedRobots);
+            engine.SortingCoordinator.SetEnabled(true);
+
+            engine.StepSingleTick();
+
+            var diagnostic = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+            Assert.AreEqual(SortingReturnNavigationState.NoAvailableWaitingGrid, diagnostic.State);
+            Assert.IsNull(diagnostic.Target);
+            Assert.IsTrue(engine.BuildSnapshot().LogEvents.Any(entry => entry.Contains("返航无等待位")));
+        }
+
+        [TestMethod]
+        public void Scenario114_SortingReturnReservesOneTargetWhilePlanning()
+        {
+            // Verifies a return request reserves exactly one waiting grid and records queue diagnostics.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var returningRobot = new SimulatedRobot(1, map.DropStations.First().Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                HasCargo = false,
+                CurrentTaskId = null
+            };
+            engine.AddRobot(returningRobot);
+            engine.SortingCoordinator.SetEnabled(true);
+            int requestCount = 0;
+            engine.SortingCoordinator.NavigationRequested += _ => requestCount++;
+
+            engine.StepSingleTick();
+            var first = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+            engine.StepSingleTick();
+            var second = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+
+            Assert.AreEqual(SortingReturnNavigationState.Queued, first.State);
+            Assert.IsNotNull(first.Target);
+            Assert.AreEqual(first.Target, second.Target);
+            Assert.AreEqual(1, requestCount);
+            Assert.AreEqual(1, first.AttemptCount);
+        }
+
+        [TestMethod]
+        public void Scenario115_SortingReturnFailureClearsReservationForRetry()
+        {
+            // Verifies a failed return plan clears its target reservation and permits a new request.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var returningRobot = new SimulatedRobot(1, map.DropStations.First().Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                HasCargo = false,
+                CurrentTaskId = null
+            };
+            engine.AddRobot(returningRobot);
+            engine.SortingCoordinator.SetEnabled(true);
+            int requestCount = 0;
+            engine.SortingCoordinator.NavigationRequested += _ => requestCount++;
+
+            engine.StepSingleTick();
+            var requestId = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id).AttemptCount;
+            engine.SortingCoordinator.ReportNavigationResult(returningRobot.Id, requestId, false);
+            var failed = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+            System.Threading.Thread.Sleep(300);
+            engine.StepSingleTick();
+            var retried = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+
+            Assert.AreEqual(SortingReturnNavigationState.Failed, failed.State);
+            Assert.IsNull(failed.Target);
+            Assert.AreEqual(SortingReturnNavigationState.Queued, retried.State);
+            Assert.AreEqual(2, requestCount);
+            Assert.AreEqual(2, retried.AttemptCount);
+        }
+
+        [TestMethod]
+        public void Scenario116_SortingReturnPlanningStartChangesDiagnosticState()
+        {
+            // Verifies the dispatcher-start callback exposes an active planning state before completion.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var returningRobot = new SimulatedRobot(1, map.DropStations.First().Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                HasCargo = false,
+                CurrentTaskId = null
+            };
+            engine.AddRobot(returningRobot);
+            engine.SortingCoordinator.SetEnabled(true);
+
+            engine.StepSingleTick();
+            engine.SortingCoordinator.MarkPlanningStarted(returningRobot.Id, 1);
+
+            var diagnostic = engine.SortingCoordinator.GetReturnNavigationDiagnostic(returningRobot.Id);
+            Assert.AreEqual(SortingReturnNavigationState.Planning, diagnostic.State);
+            Assert.IsNotNull(diagnostic.Target);
+        }
+
+        [TestMethod]
+        public void Scenario117_RcsPlanningDispatcherReportsPlannerExceptionsAsFailures()
+        {
+            // Verifies an exception inside planning work invokes the failure callback instead of stranding a pending request.
+            using var dispatcher = new RcsPlanningDispatcher(maxDegreeOfParallelism: 1);
+            using var completed = new System.Threading.ManualResetEventSlim(false);
+            int failureCount = 0;
+
+            bool enqueued = dispatcher.EnqueuePlanningTask(
+                work: () => throw new InvalidOperationException("planned test failure"),
+                onExpired: () =>
+                {
+                    failureCount++;
+                    completed.Set();
+                },
+                maxQueueWaitMilliseconds: 1000.0);
+
+            Assert.IsTrue(enqueued);
+            Assert.IsTrue(completed.Wait(2000), "规划任务抛出异常后必须在限定时间内通知失败回调");
+            Assert.AreEqual(1, failureCount, "异常任务只能报告一次失败，调用方才能安全释放返航挂起状态");
+        }
+
+        [TestMethod]
+        public void Scenario118_ConcurrentSortingReturnsReserveDistinctWaitingTargets()
+        {
+            // Verifies simultaneous completed robots reserve distinct waiting targets before asynchronous planning begins.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var drop = map.DropStations.First().Position;
+            var robots = new List<SimulatedRobot>
+            {
+                new SimulatedRobot(1, drop, 0f, map.CellSizeMeters) { SortingStage = SortingTaskStatus.MovingToWait },
+                new SimulatedRobot(2, new GridPoint(drop.X + 1, drop.Y), 0f, map.CellSizeMeters) { SortingStage = SortingTaskStatus.MovingToWait },
+                new SimulatedRobot(3, new GridPoint(drop.X + 2, drop.Y), 0f, map.CellSizeMeters) { SortingStage = SortingTaskStatus.MovingToWait }
+            };
+            engine.SetRobots(robots);
+            engine.SortingCoordinator.SetEnabled(true);
+            var requestedTargets = new List<GridPoint>();
+            engine.SortingCoordinator.NavigationRequested += request => requestedTargets.Add(request.Target);
+
+            engine.StepSingleTick();
+
+            Assert.AreEqual(3, requestedTargets.Count, "每台完成卸货的小车必须分别发起一次返航请求");
+            Assert.AreEqual(3, requestedTargets.Distinct().Count(), "并发返航小车绝不能预留同一个等待区目标");
+            foreach (var robot in robots)
+            {
+                var diagnostic = engine.SortingCoordinator.GetReturnNavigationDiagnostic(robot.Id);
+                Assert.AreEqual(SortingReturnNavigationState.Queued, diagnostic.State);
+                Assert.IsNotNull(diagnostic.Target);
+            }
+        }
+
+        [TestMethod]
+        public void Scenario119_DeliveryPlanningFailureClearsPendingRequestAndRetries()
+        {
+            // Verifies a failed delivery plan releases its pending request while the assigned robot retains cargo and retries.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var pick = map.PickStations.First();
+            var drop = map.DropStations.First();
+            var robot = new SimulatedRobot(1, pick.Position, 0f, map.CellSizeMeters)
+            {
+                HasCargo = true
+            };
+            engine.AddRobot(robot);
+            var task = engine.SortingTaskManager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-DELIVERY-RETRY", 1, 0.0);
+            engine.SortingTaskManager.TryAssignNext(robot.Id, 0.0);
+            engine.SortingTaskManager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, 0.0);
+            engine.SortingTaskManager.Advance(task.TaskId, SortingTaskStatus.Loading, 0.0);
+            engine.SortingTaskManager.Advance(task.TaskId, SortingTaskStatus.MovingToDrop, 0.0);
+            robot.CurrentTaskId = task.TaskId;
+            engine.SortingCoordinator.SetEnabled(true);
+            var requests = new List<SortingNavigationRequest>();
+            engine.SortingCoordinator.NavigationRequested += request => requests.Add(request);
+
+            engine.StepSingleTick();
+            var first = requests.Single();
+            engine.SortingCoordinator.ReportNavigationResult(robot.Id, first.RequestId, false);
+            engine.StepSingleTick();
+            Assert.AreEqual(1, requests.Count, "送货规划失败后的退避窗口内不得重复提交路径请求");
+            System.Threading.Thread.Sleep(300);
+            engine.StepSingleTick();
+
+            Assert.AreEqual(2, requests.Count, "送货规划失败后必须解除挂起状态并重新请求路径");
+            Assert.AreEqual(NavigationIntent.MoveToDrop, requests[1].Constraint.Intent);
+            Assert.IsTrue(robot.HasCargo, "送货路径失败不得丢失货物状态");
+            Assert.AreEqual(task.TaskId, robot.CurrentTaskId, "送货路径失败不得解除当前分拣任务");
+            Assert.IsTrue(requests[1].RequestId > first.RequestId, "重试必须获得新的请求标识，避免旧回调污染新请求");
+        }
+
+        [TestMethod]
+        public void Scenario120_StaleSortingNavigationResultCannotClearNewRequest()
+        {
+            // Verifies a late result from an obsolete return request cannot replace the newer request state.
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var robot = new SimulatedRobot(1, map.DropStations.First().Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait
+            };
+            engine.AddRobot(robot);
+            engine.SortingCoordinator.SetEnabled(true);
+            var requests = new List<SortingNavigationRequest>();
+            engine.SortingCoordinator.NavigationRequested += request => requests.Add(request);
+
+            engine.StepSingleTick();
+            var first = requests.Single();
+            engine.SortingCoordinator.ReportNavigationResult(robot.Id, first.RequestId, false);
+            System.Threading.Thread.Sleep(300);
+            engine.StepSingleTick();
+            var second = requests.Last();
+            engine.SortingCoordinator.ReportNavigationResult(robot.Id, first.RequestId, true);
+            engine.StepSingleTick();
+
+            Assert.AreEqual(2, requests.Count, "旧请求回调不得清除新请求挂起状态或触发第三次重复规划");
+            Assert.AreNotEqual(first.RequestId, second.RequestId);
+            Assert.AreEqual(SortingReturnNavigationState.Queued, engine.SortingCoordinator.GetReturnNavigationDiagnostic(robot.Id).State);
+        }
+
+        [TestMethod]
+        public void Scenario121_RcsPlanningDispatcherRunsHigherPriorityBeforeQueuedNormalWork()
+        {
+            // Verifies a high-priority delivery request runs before normal work already waiting behind a busy worker.
+            using var dispatcher = new RcsPlanningDispatcher(maxDegreeOfParallelism: 1);
+            using var workerStarted = new System.Threading.ManualResetEventSlim(false);
+            using var releaseWorker = new System.Threading.ManualResetEventSlim(false);
+            using var completed = new System.Threading.ManualResetEventSlim(false);
+            var order = new List<string>();
+            var sync = new object();
+
+            dispatcher.EnqueuePlanningTask(
+                () =>
+                {
+                    workerStarted.Set();
+                    releaseWorker.Wait(2000);
+                },
+                priority: PlanningWorkPriority.Normal);
+            Assert.IsTrue(workerStarted.Wait(2000), "测试前置任务必须占用唯一规划 Worker");
+
+            dispatcher.EnqueuePlanningTask(() => { lock (sync) order.Add("normal"); }, priority: PlanningWorkPriority.Normal);
+            dispatcher.EnqueuePlanningTask(() =>
+            {
+                lock (sync) order.Add("high");
+                completed.Set();
+            }, priority: PlanningWorkPriority.High);
+            releaseWorker.Set();
+
+            Assert.IsTrue(completed.Wait(2000), "高优先级规划任务必须在限定时间内执行");
+            lock (sync)
+            {
+                Assert.AreEqual("high", order[0], "高优先级送货规划必须优先于已排队的普通返航规划执行");
+            }
+        }
+
         [TestMethod]
         public void Scenario108_DeliveryPathToDropStationStrictlyAvoidsWaitingZone()
         {

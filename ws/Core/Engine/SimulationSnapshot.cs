@@ -21,6 +21,7 @@ namespace WarehouseGridSimulation.Core.Engine
         public RobotMotionState MotionState { get; init; }
         public bool HasCargo { get; init; }
         public bool IsWaitingForTask { get; init; }
+        public SortingTaskStatus SortingStage { get; init; }
         public int? CurrentTaskId { get; init; }
         public bool HasCollided { get; init; }
         public IReadOnlyList<GridPoint> CurrentPath { get; init; }
@@ -32,6 +33,13 @@ namespace WarehouseGridSimulation.Core.Engine
         public float BatteryPercentage { get; init; } = 100f;
         public int? BlockingRobotId { get; init; }
         public string AuthorizationFailureReason { get; init; }
+        public SortingReturnNavigationState ReturnNavigationState { get; init; }
+        public GridPoint? PendingReturnTarget { get; init; }
+        public double ReturnRequestSimulationTime { get; init; }
+        public double ReturnRequestWallClockTimeSeconds { get; init; }
+        public int ReturnAttemptCount { get; init; }
+        public int ReturnPlanningQueueDepth { get; init; }
+        public string ReturnNavigationFailureReason { get; init; }
     }
 
     public class TaskSnapshot
