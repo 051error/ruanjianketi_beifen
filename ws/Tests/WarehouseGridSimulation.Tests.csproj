@@ -19,6 +19,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Core\WarehouseGridSimulation.Core.csproj" />
     <ProjectReference Include="..\Skiasharp\WarehouseGridSimulation.SkiaSharp.csproj" />
+    <ProjectReference Include="..\Wes\WarehouseGridSimulation.Wes.csproj" />
   </ItemGroup>
 
 </Project>

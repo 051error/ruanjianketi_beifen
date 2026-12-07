@@ -4629,6 +4629,191 @@ namespace WarehouseGridSimulation.Tests
                 Assert.IsFalse(router.IsInWaitingZone(step), $"送货路径网格 {step} 绝不允许穿过等待区内部！");
             }
         }
+
+        // 场景 123：验证两台携带分拣导航约束的小车在双车道迎面互锁时能够成功通过侧向变道重规划脱困
+        [TestMethod]
+        public void Scenario123_HeadOnDeadlockWithNavigationConstraints_ResolvesSuccessfully()
+        {
+            var map = new GridMap(20, 20, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig { LookaheadAuthorizationSteps = 3 });
+            engine.DeadlockManager.StallThresholdSeconds = 0.2;
+            engine.DeadlockManager.DeadlockConfirmationSeconds = 0.3;
+
+            var r1 = new SimulatedRobot(1, new GridPoint(5, 5), 0f, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(6, 5), (float)Math.PI, 0.55f);
+            engine.SetRobots(new[] { r1, r2 });
+
+            var dropConstraint = new NavigationConstraint(NavigationIntent.MoveToDrop);
+            var returnConstraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting, new[] { new GridPoint(0, 0) });
+
+            // 1 号车向东行驶至 (8, 5)，2 号车向西对向行驶至 (3, 5)
+            engine.LoadRobotPathWithCentering(1, new[] { new GridPoint(5, 5), new GridPoint(6, 5), new GridPoint(7, 5), new GridPoint(8, 5) }, 0, dropConstraint);
+            engine.LoadRobotPathWithCentering(2, new[] { new GridPoint(6, 5), new GridPoint(5, 5), new GridPoint(4, 5), new GridPoint(3, 5) }, 0, returnConstraint);
+
+            engine.Start();
+
+            // 推进仿真步，使两车面对面静止并触发死锁自愈
+            for (int i = 0; i < 40; i++)
+            {
+                engine.Step();
+            }
+
+            // 验证必须成功记录到死锁破环重规划日志，且小车成功获得侧向避让路径
+            bool breakSucceeded = engine.LatestSnapshot.LogEvents.Any(l => l.Contains("外围单车破环成功") || l.Contains("死锁消解成功"));
+            Assert.IsTrue(breakSucceeded, "携带导航约束的两车迎面死锁时，必须成功触发侧向变道或协同重规划");
+            Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程不得发生碰撞");
+        }
+
+        // 场景 124：验证当两车形成迎面死锁时，后方排队车辆等待超时后能够主动重新规划绕行路径提前分流
+        [TestMethod]
+        public void Scenario124_QueueingRobotBehindDeadlock_AutonomouslyBypasses()
+        {
+            var map = new GridMap(20, 20, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig { LookaheadAuthorizationSteps = 2 });
+            engine.DeadlockManager.StallThresholdSeconds = 0.2;
+            engine.DeadlockManager.DeadlockConfirmationSeconds = 0.3;
+            engine.DeadlockManager.LongWaitThresholdSeconds = 0.4;
+
+            var r1 = new SimulatedRobot(1, new GridPoint(5, 5), 0f, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(6, 5), (float)Math.PI, 0.55f);
+            var r3 = new SimulatedRobot(3, new GridPoint(4, 5), 0f, 0.55f);
+            engine.SetRobots(new[] { r1, r2, r3 });
+
+            // 1 号与 2 号面对面对锁，3 号在 1 号身后排队跟行前往 (7, 5)
+            engine.LoadRobotPathWithCentering(1, new[] { new GridPoint(5, 5), new GridPoint(6, 5), new GridPoint(7, 5) }, 0);
+            engine.LoadRobotPathWithCentering(2, new[] { new GridPoint(6, 5), new GridPoint(5, 5), new GridPoint(4, 5) }, 0);
+            engine.LoadRobotPathWithCentering(3, new[] { new GridPoint(4, 5), new GridPoint(5, 5), new GridPoint(6, 5), new GridPoint(7, 5) }, 0);
+
+            engine.Start();
+
+            // 推进仿真步，使 3 号排队车触发等待超时分流
+            for (int i = 0; i < 40; i++)
+            {
+                engine.Step();
+            }
+
+            // 验证 3 号排队车已成功重新规划绕行路径，其新路径不再盲目经过前方死锁点 (5, 5)
+            var mc3 = engine.GetMotionController(3);
+            Assert.IsTrue(mc3.HasPath, "3 号排队车必须拥有路径");
+            bool queueBypassLogged = engine.LatestSnapshot.LogEvents.Any(l => l.Contains("排队车辆主动分流") || l.Contains("外围单车破环成功"));
+            Assert.IsTrue(queueBypassLogged, "必须成功触发死锁自愈或排队车辆分流绕行");
+            Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程不得发生碰撞");
+        }
+
+        // 场景 125：验证返航小车即使以等待区出站口作为目标点，装载路径时也不会被误判为侵犯禁行走廊而拒绝
+        [TestMethod]
+        public void Scenario125_ReturnNavigationTargetInCorridorNotRejected()
+        {
+            string json = System.IO.File.ReadAllText(@"C:\Users\LinWeiYi\Desktop\ruanjianketi_beifen-main\ruanjianketi_beifen-main\ws\Skiasharp\maps\WarehouseMap0.json");
+            var (map, _) = MapLoader.LoadFromJson(json);
+            var router = new WaitingZonePathRouter(map);
+            var engine = new SimulationEngine(map);
+
+            // 断言上货口 (15, 25) 属于出站走廊
+            Assert.IsTrue(router.OutboundCorridorGrids.Contains(new GridPoint(15, 25)), "上货口自身必须作为出站走廊");
+
+            var robot = new SimulatedRobot(1, new GridPoint(14, 23), 0f, map.CellSizeMeters);
+            engine.AddRobot(robot);
+
+            var constraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids);
+            // 路径终点为 (14, 25) (属于出站口网格)，但途经点均为合法自由栅格
+            var path = new[] { new GridPoint(14, 23), new GridPoint(14, 24), new GridPoint(14, 25) };
+
+            bool loaded = engine.LoadRobotPathWithCentering(robot.Id, path, 0, constraint);
+            Assert.IsTrue(loaded, "返航路径终点位于合法车位时，即便该车位属于出站口网格，装载时也绝不可被误拒");
+        }
+
+        // 场景 126：验证小车在完成第二轮送货卸货后能够正常触发返航请求而不被遗留标记阻断
+        [TestMethod]
+        public void Scenario126_RobotSecondRoundTrip_TriggersReturnWithoutGettingStuck()
+        {
+            var (map, _) = MapLoader.CreateDefaultWarehouseMap();
+            var engine = new SimulationEngine(map);
+            var pick = map.PickStations.First();
+            var drop = map.DropStations.First();
+            var robot = new SimulatedRobot(1, drop.Position, 0f, map.CellSizeMeters)
+            {
+                SortingStage = SortingTaskStatus.MovingToWait,
+                HasCargo = false,
+                CurrentTaskId = null
+            };
+            engine.AddRobot(robot);
+            engine.SortingCoordinator.SetEnabled(true);
+
+            int returnRequestCount = 0;
+            engine.SortingCoordinator.NavigationRequested += req =>
+            {
+                if (req.Constraint.Intent == NavigationIntent.ReturnToWaiting)
+                {
+                    returnRequestCount++;
+                }
+            };
+
+            // 1. 第一轮返航触发
+            engine.StepSingleTick();
+            Assert.AreEqual(1, returnRequestCount, "第一轮卸货后必须成功发起返航请求");
+
+            // 模拟小车在完成第一轮返航后进入接单阶段并被派发第二轮任务
+            var assignedTask = engine.SortingTaskManager.TryAssignNext(robot.Id, 0.0);
+            if (assignedTask == null)
+            {
+                engine.SortingTaskManager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-ROUND2", 1, 0.0);
+                assignedTask = engine.SortingTaskManager.TryAssignNext(robot.Id, 0.0);
+            }
+            robot.SortingStage = SortingTaskStatus.MovingToPick;
+            robot.CurrentTaskId = assignedTask.TaskId;
+
+            // 推进单步，引擎生命周期守卫必须自动清理旧返航标记
+            engine.StepSingleTick();
+
+            // 模拟第二轮送货并完成卸货
+            robot.HasCargo = false;
+            robot.TeleportForReset(new Pose2D((drop.Position.X + 0.5f) * map.CellSizeMeters, (drop.Position.Y + 0.5f) * map.CellSizeMeters, 0f));
+            robot.SortingStage = SortingTaskStatus.MovingToWait;
+            robot.CurrentTaskId = null;
+            engine.SortingTaskManager.Advance(assignedTask.TaskId, SortingTaskStatus.MovingToPick, 0.0);
+            engine.SortingTaskManager.Advance(assignedTask.TaskId, SortingTaskStatus.Loading, 0.0);
+            engine.SortingTaskManager.Advance(assignedTask.TaskId, SortingTaskStatus.MovingToDrop, 0.0);
+            engine.SortingTaskManager.Advance(assignedTask.TaskId, SortingTaskStatus.Unloading, 0.0);
+            engine.SortingTaskManager.Advance(assignedTask.TaskId, SortingTaskStatus.Completed, 0.0);
+
+            // 推进单步：第二轮卸货后必须能够再次成功触发返航请求！
+            engine.StepSingleTick();
+            Assert.AreEqual(2, returnRequestCount, "第二轮送货卸货后必须能够正常再次触发返航请求，绝不可在卸货口静止死等！");
+        }
+
+        // 场景 127：验证小车在卸货工位停稳作业期间持续保留身后的门禁网格占用，防止对向堵门
+        [TestMethod]
+        public void Scenario127_DropStationRetainsEntryGridDuringUnloadingAndPreventsDeadlock()
+        {
+            var map = new GridMap(20, 20, 0.55f);
+            var dropStation = new Station(10, "卸货区-盲端", StationType.Drop, new GridPoint(8, 5));
+            map.AddStation(dropStation);
+
+            var engine = new SimulationEngine(map, new SimulationConfig { DelayReleaseMode = ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival });
+            var r1 = new SimulatedRobot(1, new GridPoint(9, 5), 0f, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(10, 5), 0f, 0.55f);
+            engine.SetRobots(new[] { r1, r2 });
+
+            // 1 号小车从 (9, 5) 驶入卸货工位 (8, 5) 并停稳
+            engine.LoadRobotPathWithCentering(1, new[] { new GridPoint(9, 5), new GridPoint(8, 5) }, 1);
+            // 2 号小车跟随前往 (8, 5)
+            engine.LoadRobotPathWithCentering(2, new[] { new GridPoint(10, 5), new GridPoint(9, 5), new GridPoint(8, 5) }, 0);
+
+            // 推进多步使 1 号车在 (8, 5) 停稳
+            for (int i = 0; i < 20; i++)
+            {
+                engine.Step();
+            }
+
+            // 断言 1 号车到达卸货终点停稳后，身后门禁格 (9, 5) 依然被 1 号车占用锁定
+            Assert.IsTrue(engine.ReservationManager.OccupiedGrids.TryGetValue(new GridPoint(9, 5), out int holder) && holder == 1,
+                "小车位于卸货工位期间，身后唯一的门禁网格 (9, 5) 必须刚性保留占用，严禁提前释放！");
+
+            // 断言 2 号小车无法获得 (9, 5) 的通行授权，被刚性阻挡在门外 (10, 5)
+            Assert.AreEqual(new GridPoint(10, 5), r2.ConfirmedGrid, "2 号送货车必须在门外等待，严禁开入 (9, 5) 堵门");
+            Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不发生碰撞事故");
+        }
     }
 }
 

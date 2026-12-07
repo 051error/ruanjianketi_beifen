@@ -210,6 +210,177 @@ namespace WarehouseGridSimulation.Core.App
             return SessionManager.CreateTransportTask(pickStationId, dropStationId, priority, _engine);
         }
 
+        /// <summary>
+        /// 处理外部 WES/HTTP 传入的搬运任务创建请求。
+        public SimulationMode CurrentMode { get; set; } = SimulationMode.SingleRobot;
+
+        /// <summary>
+        /// 处理外部 WES/HTTP 传入的搬运任务创建请求。
+        /// 【约束】仅在分拣模式 (SimulationMode.Sorting) 下才能接受 WES 任务派发。
+        /// 遵循站点模糊查找规则（名称优先、ID 兜底）以及全局 TaskId 幂等规则。
+        /// </summary>
+        public (bool Success, ExternalTaskInfo Task, string ErrorMessage, bool IsConflict) HandleExternalCreateTask(
+            string source,
+            string destination,
+            string taskId,
+            int priority = 1)
+        {
+            var engine = _engine;
+            if (engine == null)
+            {
+                return (false, null, "仿真引擎尚未就绪", false);
+            }
+
+            // 模式校验：只有处于分拣模式下才能接受 WES 任务派发
+            if (CurrentMode != SimulationMode.Sorting)
+            {
+                string modeName = CurrentMode switch
+                {
+                    SimulationMode.SingleRobot => "单机模式",
+                    SimulationMode.MultiRobot => "多机模式",
+                    _ => CurrentMode.ToString()
+                };
+                return (false, null, $"当前 RCS 处于【{modeName}】，仅在【分拣模式】下才接受 WES 任务派发。请在 RCS 界面右上角模式选择中切换至【分拣模式】并启动分拣。", false);
+            }
+
+            var map = engine.Map;
+            if (map == null)
+            {
+                return (false, null, "地图未就绪", false);
+            }
+
+            var pick = map.FindStation(source);
+            if (pick == null)
+            {
+                return (false, null, $"未找到搬运起点站点: '{source}'", false);
+            }
+
+            var drop = map.FindStation(destination);
+            if (drop == null)
+            {
+                return (false, null, $"未找到搬运终点站点: '{destination}'", false);
+            }
+
+            if (pick.Id == drop.Id)
+            {
+                return (false, null, $"搬运起点与终点不能相同 (站点: {pick.Name})", false);
+            }
+
+            // 分拣模式：将任务提交给分拣任务池 SortingTaskManager
+            bool ok = engine.SortingTaskManager.TryCreateOrGetTask(
+                pick,
+                drop,
+                taskId,
+                priority,
+                engine.SimulationTime,
+                out var sortingSnapshot,
+                out string conflictReason);
+
+            if (!ok)
+            {
+                var existingInfo = sortingSnapshot != null ? new ExternalTaskInfo
+                {
+                    TaskId = sortingSnapshot.ExternalTaskId,
+                    Source = sortingSnapshot.PickStationName,
+                    Destination = sortingSnapshot.DropStationName,
+                    Status = sortingSnapshot.ExternalStatus,
+                    InternalStatus = sortingSnapshot.Status.ToString(),
+                    AssignedRobotId = sortingSnapshot.AssignedRobotId,
+                    FailureReason = sortingSnapshot.FailureReason
+                } : null;
+                return (false, existingInfo, conflictReason, true);
+            }
+
+            // 自动启动/唤醒物理仿真推进与分拣协调器，确保分拣机群立即开始排队出站与搬运
+            if (!engine.IsRunning || engine.IsPaused)
+            {
+                engine.Start();
+            }
+            if (!engine.SortingCoordinator.IsEnabled)
+            {
+                engine.SortingCoordinator.SetNavigationPlanner(MultiAgentPlannerRegistry.Default);
+                engine.SortingCoordinator.SetEnabled(true);
+            }
+
+            engine.EnqueueCommand(() =>
+            {
+                engine.Log($"[WES分拣任务] #{sortingSnapshot.ExternalTaskId}: [{pick.Name}] -> [{drop.Name}] 状态: {sortingSnapshot.Status}");
+                engine.PublishSnapshot();
+            });
+
+            var taskInfo = new ExternalTaskInfo
+            {
+                TaskId = sortingSnapshot.ExternalTaskId,
+                Source = sortingSnapshot.PickStationName,
+                Destination = sortingSnapshot.DropStationName,
+                Status = sortingSnapshot.ExternalStatus,
+                InternalStatus = sortingSnapshot.Status.ToString(),
+                AssignedRobotId = sortingSnapshot.AssignedRobotId,
+                FailureReason = sortingSnapshot.FailureReason
+            };
+
+            return (true, taskInfo, null, false);
+        }
+
+        /// <summary>
+        /// 获取当前激活地图的所有有效站点（取货点、卸货点、等待区等）。
+        /// 地图重载或切换后将自动返回新地图的最新站点集合。
+        /// </summary>
+        public IReadOnlyList<Station> GetCurrentStations()
+        {
+            return _engine?.Map?.Stations?.ToList() ?? (IReadOnlyList<Station>)Array.Empty<Station>();
+        }
+
+        /// <summary>
+        /// 根据外部任务编号统一查询任务详情快照（优先查询分拣任务池，兜底查询常规搬运任务池）。
+        /// </summary>
+        public ExternalTaskInfo GetExternalTaskInfo(string taskId)
+        {
+            if (string.IsNullOrWhiteSpace(taskId) || _engine == null) return null;
+
+            // 1. 优先查询分拣任务池
+            var sortingTask = _engine.SortingTaskManager?.GetTaskByExternalId(taskId);
+            if (sortingTask != null)
+            {
+                return new ExternalTaskInfo
+                {
+                    TaskId = sortingTask.ExternalTaskId,
+                    Source = sortingTask.PickStationName,
+                    Destination = sortingTask.DropStationName,
+                    Status = sortingTask.ExternalStatus,
+                    InternalStatus = sortingTask.Status.ToString(),
+                    AssignedRobotId = sortingTask.AssignedRobotId,
+                    FailureReason = sortingTask.FailureReason
+                };
+            }
+
+            // 2. 兜底查询常规搬运任务池
+            var regularTask = _engine.TaskManager?.GetTaskByExternalId(taskId);
+            if (regularTask != null)
+            {
+                return new ExternalTaskInfo
+                {
+                    TaskId = regularTask.ExternalTaskId,
+                    Source = regularTask.PickStation?.Name,
+                    Destination = regularTask.DropStation?.Name,
+                    Status = regularTask.ExternalStatus,
+                    InternalStatus = regularTask.Status.ToString(),
+                    AssignedRobotId = regularTask.AssignedRobotId,
+                    FailureReason = regularTask.FailureReason
+                };
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 根据外部任务编号查询任务快照。
+        /// </summary>
+        public WarehouseTask GetExternalTask(string taskId)
+        {
+            return _engine?.TaskManager?.GetTaskByExternalId(taskId);
+        }
+
         public bool CreateRandomTask()
         {
             // 使用随机上货和卸货站点创建搬运任务。

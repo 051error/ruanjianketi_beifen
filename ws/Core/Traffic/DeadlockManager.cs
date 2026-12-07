@@ -133,9 +133,9 @@ namespace WarehouseGridSimulation.Core.Traffic
     /// </summary>
     public sealed class DeadlockManager
     {
-        public double StallThresholdSeconds { get; set; } = 2.0;
-        public double DeadlockConfirmationSeconds { get; set; } = 1.2;
-        public double LongWaitThresholdSeconds { get; set; } = 3.5;
+        public double StallThresholdSeconds { get; set; } = 1.2;
+        public double DeadlockConfirmationSeconds { get; set; } = 0.6;
+        public double LongWaitThresholdSeconds { get; set; } = 2.5;
 
         private readonly Dictionary<int, double> _lastProgressTime = new Dictionary<int, double>();
         private readonly Dictionary<int, GridPoint> _lastProgressGrid = new Dictionary<int, GridPoint>();
@@ -147,6 +147,19 @@ namespace WarehouseGridSimulation.Core.Traffic
             _lastProgressTime.Clear();
             _lastProgressGrid.Clear();
             _deadlockCycleStartTime.Clear();
+        }
+
+        public void ResetCycle(IEnumerable<int> cycleAgents, int replannedRobotId, float currentSimSeconds)
+        {
+            // 精准重置已成功自愈破环的相关死锁环时钟与当事机器人的停滞时钟，绝不抹除后方无辜排队小车的等待计时。
+            if (cycleAgents != null)
+            {
+                foreach (int aid in cycleAgents)
+                {
+                    _deadlockCycleStartTime.Remove(aid);
+                }
+            }
+            _lastProgressTime[replannedRobotId] = currentSimSeconds;
         }
 
         public DeadlockDiagnosticReport Diagnose(
@@ -401,6 +414,25 @@ namespace WarehouseGridSimulation.Core.Traffic
             else
             {
                 report.Status = DeadlockStatus.TemporaryWaiting;
+            }
+
+            // 同步收集处于死锁环后方、受死锁区域阻挡等待超时超过 LongWaitThresholdSeconds 的排队后车
+            var cycleAgents = new HashSet<int>(detectedCycles.SelectMany(c => c));
+            var queueingLongWaitAgents = new List<int>();
+            foreach (int stalledId in stalledCandidates)
+            {
+                if (cycleAgents.Contains(stalledId)) continue;
+                float waitSec = reservations.GetRobotWaitTime(stalledId);
+                double stallDuration = currentSimSeconds - (_lastProgressTime.TryGetValue(stalledId, out double pt) ? pt : currentSimSeconds);
+                if (waitSec >= (float)LongWaitThresholdSeconds || stallDuration >= LongWaitThresholdSeconds)
+                {
+                    queueingLongWaitAgents.Add(stalledId);
+                }
+            }
+
+            if (queueingLongWaitAgents.Count > 0)
+            {
+                report.LongWaitBlockedAgents.AddRange(queueingLongWaitAgents.Distinct());
             }
 
             return report;

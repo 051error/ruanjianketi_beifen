@@ -24,6 +24,7 @@ namespace WarehouseGridSimulation.Core.Tasks
 
         private readonly object _sync = new object();
         private readonly Dictionary<int, SortingTask> _tasks = new Dictionary<int, SortingTask>();
+        private readonly Dictionary<string, SortingTask> _tasksByExternalId = new Dictionary<string, SortingTask>(StringComparer.OrdinalIgnoreCase);
         private readonly StationOccupancyLockManager _lockManager = new StationOccupancyLockManager();
         private int _nextTaskId = 1;
 
@@ -52,7 +53,75 @@ namespace WarehouseGridSimulation.Core.Tasks
             {
                 var task = new SortingTask(_nextTaskId++, pickStation, dropStation, cargo, cargoCode, priority, now);
                 _tasks[task.TaskId] = task;
+                if (!string.IsNullOrWhiteSpace(task.ExternalTaskId))
+                {
+                    _tasksByExternalId[task.ExternalTaskId] = task;
+                }
                 return new SortingTaskSnapshot(task);
+            }
+        }
+
+        public bool TryCreateOrGetTask(
+            Station pickStation,
+            Station dropStation,
+            string externalTaskId,
+            int priority,
+            double now,
+            out SortingTaskSnapshot task,
+            out string conflictReason)
+        {
+            if (pickStation == null) throw new ArgumentNullException(nameof(pickStation));
+            if (dropStation == null) throw new ArgumentNullException(nameof(dropStation));
+
+            conflictReason = null;
+
+            lock (_sync)
+            {
+                if (!string.IsNullOrWhiteSpace(externalTaskId) && _tasksByExternalId.TryGetValue(externalTaskId, out var existing))
+                {
+                    bool sameContent = existing.PickStation.Id == pickStation.Id &&
+                                       existing.DropStation.Id == dropStation.Id;
+
+                    if (sameContent)
+                    {
+                        task = new SortingTaskSnapshot(existing);
+                        return true;
+                    }
+
+                    task = new SortingTaskSnapshot(existing);
+                    conflictReason = $"任务 ID '{externalTaskId}' 已存在但起点/终点不匹配 (已存在: {existing.PickStation.Name}->{existing.DropStation.Name}, 本次: {pickStation.Name}->{dropStation.Name})";
+                    return false;
+                }
+
+                // 外部任务默认优先级较高 (默认为 10，高于自动随机任务的 1)，确保队首机器人优先执行 WES 下发的任务
+                int actualPriority = priority > 1 ? priority : 10;
+                var newTask = new SortingTask(
+                    _nextTaskId++,
+                    pickStation,
+                    dropStation,
+                    CargoType.StandardBox,
+                    externalTaskId,
+                    actualPriority,
+                    now,
+                    externalTaskId);
+
+                _tasks[newTask.TaskId] = newTask;
+                if (!string.IsNullOrWhiteSpace(newTask.ExternalTaskId))
+                {
+                    _tasksByExternalId[newTask.ExternalTaskId] = newTask;
+                }
+
+                task = new SortingTaskSnapshot(newTask);
+                return true;
+            }
+        }
+
+        public SortingTaskSnapshot GetTaskByExternalId(string externalTaskId)
+        {
+            if (string.IsNullOrWhiteSpace(externalTaskId)) return null;
+            lock (_sync)
+            {
+                return _tasksByExternalId.TryGetValue(externalTaskId, out var task) ? new SortingTaskSnapshot(task) : null;
             }
         }
 
@@ -216,6 +285,7 @@ namespace WarehouseGridSimulation.Core.Tasks
             lock (_sync)
             {
                 _tasks.Clear();
+                _tasksByExternalId.Clear();
                 _lockManager.Clear();
                 _nextTaskId = 1;
             }

@@ -27,7 +27,12 @@ namespace WarehouseGridSimulation.Core.Planning
             // robotId: 目标机器人全局唯一编号; path: 规划下发的离散路径栅格序列; initialAuthorizedIndex: 可选的初始授权步数索引; engine: 当前仿真引擎实例。
             if (path == null || path.Count == 0 || engine == null) return false;
             var activeConstraint = constraint;
-            if (activeConstraint != null && path.Skip(1).Any(activeConstraint.IsForbidden)) return false;
+            if (activeConstraint != null)
+            {
+                bool violates = (path.Count > 2 && path.Skip(1).Take(path.Count - 2).Any(activeConstraint.IsForbidden)) ||
+                                (activeConstraint.IsForbidden(path[^1]) && (engine.Map?.WaitingStations == null || !engine.Map.WaitingStations.Any(s => s.Position == path[^1])));
+                if (violates) return false;
+            }
             if (engine.RobotManager.IsManualOverrideActive(robotId) || engine.RobotManager.IsManualExitAwaitingConfirmation(robotId)) return false;
 
             engine.RobotManager.AdvanceRobotPathSessionVersion(robotId);

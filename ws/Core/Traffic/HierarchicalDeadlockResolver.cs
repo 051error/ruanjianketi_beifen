@@ -91,7 +91,6 @@ namespace WarehouseGridSimulation.Core.Traffic
                 var mc = engine.GetMotionController(robotId);
                 if (r == null || mc == null || !mc.HasPath || mc.CurrentPath.Count == 0) continue;
                 var navigationConstraint = engine.GetNavigationConstraint(robotId);
-                if (navigationConstraint?.Intent == NavigationIntent.ReturnToWaiting) continue;
 
                 // 处于等待区内的小车严禁执行自主绕障重规划
                 if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == r.ConfirmedGrid)) continue;
@@ -112,6 +111,10 @@ namespace WarehouseGridSimulation.Core.Traffic
                         var otherRobot = engine.GetRobot(otherId);
                         if (otherRobot != null) blockedByOthers.Add(otherRobot.ConfirmedGrid);
                     }
+                }
+                if (mc.AuthorizedIndex + 1 < mc.CurrentPath.Count)
+                {
+                    blockedByOthers.Add(mc.CurrentPath[mc.AuthorizedIndex + 1]);
                 }
 
                 IReadOnlyList<GridPoint> path = null;
@@ -146,7 +149,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (path != null && path.Count > 1)
                 {
                     engine.LoadRobotPathWithCentering(robotId, path, 0, navigationConstraint);
-                    engine.DeadlockManager.Reset();
+                    engine.DeadlockManager.ResetCycle(candidateRobotIds, robotId, engine.SimulationTime);
                     engine.ResetDeadlockCheckTime();
                     bool isStationaryBlocked = report.StationaryBlockedAgents != null && report.StationaryBlockedAgents.Contains(robotId);
                     bool isLongWaitBlocked = report.LongWaitBlockedAgents != null && report.LongWaitBlockedAgents.Contains(robotId);
@@ -186,7 +189,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (victimId > 0 && engine.PathPlanner != null)
                 {
                     var victimRobot = engine.GetRobot(victimId);
-                    if (victimRobot != null && engine.GetNavigationConstraint(victimId)?.Intent == NavigationIntent.ReturnToWaiting) continue;
+                    var victimConstraint = engine.GetNavigationConstraint(victimId);
                     var victimMc = engine.GetMotionController(victimId);
                     if (victimRobot != null && victimMc != null && victimMc.HasPath && victimMc.CurrentPath.Count > 0)
                     {
@@ -194,6 +197,10 @@ namespace WarehouseGridSimulation.Core.Traffic
                         if (victimRobot.ConfirmedGrid == target) continue;
 
                         var blockedByOthers = new HashSet<GridPoint>(GetImpassableGrids(engine, victimId));
+                        if (victimConstraint != null)
+                        {
+                            blockedByOthers.UnionWith(victimConstraint.ForbiddenGrids);
+                        }
                         foreach (int otherId in cycle.Agents)
                         {
                             if (otherId != victimId)
@@ -202,17 +209,75 @@ namespace WarehouseGridSimulation.Core.Traffic
                                 if (otherRobot != null) blockedByOthers.Add(otherRobot.ConfirmedGrid);
                             }
                         }
+                        // 核心：强制将当前死锁冲突栅格以及小车正受阻无法进入的下一步栅格纳入避让障碍，确保规划出的新路径真正属于侧向绕障而不是重走老路
+                        foreach (var rel in cycle.Relations.Where(r => r.WaitingAgent == victimId))
+                        {
+                            blockedByOthers.Add(rel.ConflictGrid);
+                        }
+                        if (victimMc.AuthorizedIndex + 1 < victimMc.CurrentPath.Count)
+                        {
+                            blockedByOthers.Add(victimMc.CurrentPath[victimMc.AuthorizedIndex + 1]);
+                        }
 
                         var singleResult = engine.PathPlanner.PlanPath(engine.Map, victimRobot.ConfirmedGrid, target, pt => pt != target && blockedByOthers.Contains(pt));
                         if (singleResult.Success && singleResult.Path != null && singleResult.Path.Count > 1)
                         {
-                            engine.LoadRobotPathWithCentering(victimId, singleResult.Path, 0);
+                            engine.LoadRobotPathWithCentering(victimId, singleResult.Path, 0, victimConstraint);
 
-                            engine.DeadlockManager.Reset();
+                            engine.DeadlockManager.ResetCycle(cycle.Agents, victimId, engine.SimulationTime);
                             engine.ResetDeadlockCheckTime();
                             engine.Log($"[外围单车破环成功] 成功调度外围边缘小车 #{victimId} 侧向避让，死锁环瞬间打破，机群全线自发疏通！");
                             return true;
                         }
+                    }
+                }
+            }
+
+            // -------------------------------------------------------------
+            // 第一级增强策略：死锁队列后方长等待排队车辆主动分流绕障 (Queue Detour Bypass)
+            // -------------------------------------------------------------
+            if (report.LongWaitBlockedAgents != null && report.LongWaitBlockedAgents.Count > 0)
+            {
+                foreach (int queueRobotId in report.LongWaitBlockedAgents)
+                {
+                    var qr = engine.GetRobot(queueRobotId);
+                    var qmc = engine.GetMotionController(queueRobotId);
+                    if (qr == null || qmc == null || !qmc.HasPath || qmc.CurrentPath.Count == 0) continue;
+                    var qConstraint = engine.GetNavigationConstraint(queueRobotId);
+
+                    // 处于等待区内的小车严禁执行自主绕障重规划
+                    if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == qr.ConfirmedGrid)) continue;
+
+                    var qTarget = qmc.CurrentPath[^1];
+                    if (qr.ConfirmedGrid == qTarget) continue;
+
+                    var blockedByOthers = new HashSet<GridPoint>(GetImpassableGrids(engine, queueRobotId));
+                    if (qConstraint != null)
+                    {
+                        blockedByOthers.UnionWith(qConstraint.ForbiddenGrids);
+                    }
+                    foreach (var c in report.DeadlockCycles)
+                    {
+                        foreach (int aid in c.Agents)
+                        {
+                            var deadlockedRobot = engine.GetRobot(aid);
+                            if (deadlockedRobot != null) blockedByOthers.Add(deadlockedRobot.ConfirmedGrid);
+                        }
+                    }
+                    foreach (int otherQueueId in report.LongWaitBlockedAgents)
+                    {
+                        if (otherQueueId != queueRobotId)
+                        {
+                            var otherQueueRobot = engine.GetRobot(otherQueueId);
+                            if (otherQueueRobot != null) blockedByOthers.Add(otherQueueRobot.ConfirmedGrid);
+                        }
+                    }
+
+                    var queueBypassResult = engine.PathPlanner?.PlanPath(engine.Map, qr.ConfirmedGrid, qTarget, pt => pt != qTarget && blockedByOthers.Contains(pt));
+                    if (queueBypassResult != null && queueBypassResult.Success && queueBypassResult.Path != null && queueBypassResult.Path.Count > 1)
+                    {
+                        engine.LoadRobotPathWithCentering(queueRobotId, queueBypassResult.Path, 0, qConstraint);
+                        engine.Log($"[排队车辆主动分流] 排队小车 #{queueRobotId} 等待前方死锁区域过久，成功重规划备选绕行路径 -> [{qTarget.X}, {qTarget.Y}]！");
                     }
                 }
             }
@@ -228,19 +293,29 @@ namespace WarehouseGridSimulation.Core.Traffic
                     involvedRobotIds.Add(rId);
                 }
             }
+            if (report.LongWaitBlockedAgents != null)
+            {
+                foreach (int queueId in report.LongWaitBlockedAgents)
+                {
+                    if (involvedRobotIds.Count >= engine.Config.CongestionClusterMaximumRobots) break;
+                    involvedRobotIds.Add(queueId);
+                }
+            }
 
             var replanTasks = new List<AgentTask>();
             var replanRobots = new List<SimulatedRobot>();
             foreach (int rId in involvedRobotIds)
             {
-                if (engine.GetNavigationConstraint(rId) != null) continue;
                 var r = engine.GetRobot(rId);
                 var mc = engine.GetMotionController(rId);
                 if (r != null && mc != null && mc.HasPath && mc.CurrentPath.Count > 0)
                 {
                     var target = mc.CurrentPath[^1];
-                    replanTasks.Add(new AgentTask(r.Id, r.ConfirmedGrid, target));
-                    replanRobots.Add(r);
+                    if (r.ConfirmedGrid != target)
+                    {
+                        replanTasks.Add(new AgentTask(r.Id, r.ConfirmedGrid, target));
+                        replanRobots.Add(r);
+                    }
                 }
             }
 
@@ -255,6 +330,14 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             engine.Log($"[死锁诊断] {report.ResolutionDetails}，正在启动在线协同重规划...");
             var dynamicObstaclesForMa = GetDynamicObstaclesForReplanning(engine, -1, replanTasks.Select(t => t.AgentId));
+            foreach (var task in replanTasks)
+            {
+                var constraint = engine.GetNavigationConstraint(task.AgentId);
+                if (constraint?.ForbiddenGrids != null)
+                {
+                    dynamicObstaclesForMa.UnionWith(constraint.ForbiddenGrids);
+                }
+            }
             if (engine.Config.EnableBackgroundWorker)
             {
                 var planner = engine.MultiAgentPathPlanner;
@@ -276,14 +359,14 @@ namespace WarehouseGridSimulation.Core.Traffic
                         {
                             for (int i = 0; i < replanRobots.Count; i++)
                             {
-                                engine.LoadRobotPathWithCentering(replanRobots[i].Id, res.AgentPaths[i], 0);
+                                engine.LoadRobotPathWithCentering(replanRobots[i].Id, res.AgentPaths[i], 0, engine.GetNavigationConstraint(replanRobots[i].Id));
                             }
                             engine.DeadlockManager.Reset();
                             engine.ResetDeadlockCheckTime();
                             engine.Log($"[死锁消解成功] 后台局部时空协同重规划成功 ({res.ElapsedMilliseconds}ms)，机群重新解冻推进！");
                         }
                     });
-                });
+                }, priority: PlanningWorkPriority.Critical, maxQueueWaitMilliseconds: 800.0);
                 return true;
             }
 
@@ -301,7 +384,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 {
                     var r = replanRobots[i];
                     var newPath = replanResult.AgentPaths[i];
-                    engine.LoadRobotPathWithCentering(r.Id, newPath, 0);
+                    engine.LoadRobotPathWithCentering(r.Id, newPath, 0, engine.GetNavigationConstraint(r.Id));
                 }
 
                 engine.DeadlockManager.Reset();
@@ -343,19 +426,21 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             foreach (var r in engine.Robots)
             {
-                if (engine.GetNavigationConstraint(r.Id) != null)
-                {
-                    parkedObstacles.Add(r.ConfirmedGrid);
-                    continue;
-                }
                 var mc = engine.GetMotionController(r.Id);
                 bool isEnRoute = mc != null && mc.HasPath && !mc.IsPathCompleted && mc.CurrentPath.Count > 0;
 
                 if (isEnRoute)
                 {
                     var target = mc.CurrentPath[^1];
-                    activeTasks.Add(new AgentTask(r.Id, r.ConfirmedGrid, target));
-                    activeRobotIds.Add(r.Id);
+                    if (r.ConfirmedGrid != target)
+                    {
+                        activeTasks.Add(new AgentTask(r.Id, r.ConfirmedGrid, target));
+                        activeRobotIds.Add(r.Id);
+                    }
+                    else
+                    {
+                        parkedObstacles.Add(r.ConfirmedGrid);
+                    }
                 }
                 else
                 {
@@ -395,7 +480,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                                 {
                                     int rId = activeRobotIds[i];
                                     var newPath = planResult.AgentPaths[i];
-                                    engine.LoadRobotPathWithCentering(rId, newPath, 0);
+                                    engine.LoadRobotPathWithCentering(rId, newPath, 0, engine.GetNavigationConstraint(rId));
                                 }
 
                                 engine.DeadlockManager.Reset();
@@ -418,7 +503,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                     _isGlobalReplanningActive = false;
                     engine.Log($"[全局重规划异常] {ex.Message}");
                 }
-            });
+            }, priority: PlanningWorkPriority.Critical, maxQueueWaitMilliseconds: 800.0);
 
             return true;
         }

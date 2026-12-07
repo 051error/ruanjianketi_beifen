@@ -556,8 +556,7 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 2：读取一致的当前状态 & 更新任务分配
             TaskManager.AssignPendingTasks(Robots, Map, PathPlanner, (robot, task, path) =>
             {
-                // 初始授权第一格 (当前所在格)
-                robot.Controller.SetPath(path, initialAuthorizedIndex: 0);
+                LoadRobotPathWithCentering(robot.Id, path);
                 Log($"任务 #{task.Id} 分配给机器人 #{robot.Id}，前往上货点 {task.PickStation.Name}");
             });
 
@@ -565,12 +564,13 @@ namespace WarehouseGridSimulation.Core.Engine
             TaskManager.UpdateActiveTasks(dt, Robots, Map, PathPlanner,
                 onProceedToDrop: (robot, task, path) =>
                 {
-                    robot.Controller.SetPath(path, initialAuthorizedIndex: 0);
+                    LoadRobotPathWithCentering(robot.Id, path);
                     Log($"机器人 #{robot.Id} 完成上货，装载货物前往卸货点 {task.DropStation.Name}");
                 },
                 onTaskCompleted: (robot, task) =>
                 {
                     robot.Controller.ClearPath();
+                    ReservationManager.ReleaseRobotReservations(robot.Id, robot.ConfirmedGrid);
                     Log($"机器人 #{robot.Id} 完成卸货，任务 #{task.Id} 已顺利完成！");
                 });
 
@@ -582,8 +582,8 @@ namespace WarehouseGridSimulation.Core.Engine
                 // 步骤 4.1：回收长期未取得确认栅格进展的远端预约，避免陈旧预约永久堵塞通道。
                 TrafficCoordinator.MaintainReservationProgressWatchdog(Robots, RobotManager.MotionControllers, ReservationManager, Config, RobotManager.ManualOverrideRobotIds, RobotManager.ManualExitAwaitingConfirmationRobotIds, SimulationTime, Log);
 
-                // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解 (后台线程环境自适应降频为 1.0 秒以释放算力，单步测试环境自适应 0.2 秒以灵敏响应)
-                float deadlockInterval = Config.DeadlockCheckIntervalSeconds ?? (Config.EnableBackgroundWorker ? 1.0f : 0.2f);
+                // 步骤 4.2：周期性死锁拓扑诊断与在线协同重规划自主消解 (后台线程环境自适应降频为 0.5 秒以灵敏响应，单步测试环境自适应 0.2 秒)
+                float deadlockInterval = Config.DeadlockCheckIntervalSeconds ?? (Config.EnableBackgroundWorker ? 0.5f : 0.2f);
                 if (Robots.Count > 1 && (SimulationTime - _lastDeadlockCheckTime >= deadlockInterval || _lastDeadlockCheckTime <= 0f))
                 {
                     _lastDeadlockCheckTime = SimulationTime;
@@ -598,7 +598,10 @@ namespace WarehouseGridSimulation.Core.Engine
             // 步骤 5：生成机器人基础指令 (仅在拥有活动导航路径时由控制器下发指令，否则保留外部直接下发的手动控制信号)
             if (SortingCoordinator.IsEnabled)
             {
-                SortingCoordinator.EnsurePendingTasks(this, Math.Max(5, Robots.Count));
+                if (SortingCoordinator.AutoGenerateTasksEnabled)
+                {
+                    SortingCoordinator.EnsurePendingTasks(this, Math.Max(5, Robots.Count));
+                }
                 SortingCoordinator.Tick(dt, SimulationTime, Robots);
                 SortingCoordinator.UpdateWaitingQueue(this);
                 SortingCoordinator.DispatchQueueHead(this);
@@ -690,7 +693,10 @@ namespace WarehouseGridSimulation.Core.Engine
                         }
 
                         // 排队停稳即刻释放：在等待区或到达即释放模式下，在途小车在当前确认网格完全停稳时，车体已完全收容在网格内，立即释放身后历史栅格与通道边锁
-                        if (robot.MotionState == RobotMotionState.Stopped &&
+                        // 核心：若小车位于卸货工位 (DropStations)，严禁提前释放身后的门禁通道栅格，必须保留作为出门通道！
+                        bool isAtDropStation = Map?.DropStations != null && Map.DropStations.Any(s => s.Position == robot.ConfirmedGrid);
+                        if (!isAtDropStation &&
+                            robot.MotionState == RobotMotionState.Stopped &&
                             robot.LinearVelocity <= robot.Config.SpeedTolerance &&
                             Math.Abs(robot.AngularVelocity) <= 0.05f &&
                             (ReservationManager.DelayReleaseMode == ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival ||
@@ -703,7 +709,10 @@ namespace WarehouseGridSimulation.Core.Engine
                     // 检查机器人是否到达终点停稳
                     if (controller.HasPath && controller.IsPathCompleted && robot.MotionState == RobotMotionState.Stopped)
                     {
-                        ReservationManager.DelayReleaseMode = Config.DelayReleaseMode;
+                        bool isAtDropStation = Map?.DropStations != null && Map.DropStations.Any(s => s.Position == robot.ConfirmedGrid);
+                        ReservationManager.DelayReleaseMode = isAtDropStation
+                            ? ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination
+                            : Config.DelayReleaseMode;
                         ReservationManager.OnDestinationReached(robot.Id, robot.ConfirmedGrid);
 
                         RobotDestinationReached?.Invoke(robot, robot.ConfirmedGrid);

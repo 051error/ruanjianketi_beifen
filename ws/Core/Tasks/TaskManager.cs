@@ -20,29 +20,112 @@ namespace WarehouseGridSimulation.Core.Tasks
     /// </summary>
     public class TaskManager
     {
+        private readonly object _lock = new object();
         private readonly List<WarehouseTask> _tasks = new List<WarehouseTask>();
+        private readonly Dictionary<string, WarehouseTask> _tasksByExternalId = new Dictionary<string, WarehouseTask>(StringComparer.OrdinalIgnoreCase);
         private int _nextTaskId = 1;
 
-        public IReadOnlyList<WarehouseTask> Tasks => _tasks;
+        public IReadOnlyList<WarehouseTask> Tasks
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _tasks.ToList();
+                }
+            }
+        }
 
         public event Action<WarehouseTask> TaskStatusChanged;
         public event Action<WarehouseTask, string> TaskFailed;
 
         public void Clear()
         {
-            _tasks.Clear();
-            _nextTaskId = 1;
+            lock (_lock)
+            {
+                _tasks.Clear();
+                _tasksByExternalId.Clear();
+                _nextTaskId = 1;
+            }
         }
 
-        public WarehouseTask CreateTask(Station pickStation, Station dropStation, int priority = 1)
+        public WarehouseTask CreateTask(Station pickStation, Station dropStation, int priority = 1, string externalTaskId = null)
         {
             if (pickStation == null) throw new ArgumentNullException(nameof(pickStation));
             if (dropStation == null) throw new ArgumentNullException(nameof(dropStation));
 
-            var task = new WarehouseTask(_nextTaskId++, pickStation, dropStation, priority);
-            _tasks.Add(task);
+            WarehouseTask task;
+            lock (_lock)
+            {
+                task = new WarehouseTask(_nextTaskId++, pickStation, dropStation, priority, externalTaskId);
+                _tasks.Add(task);
+                _tasksByExternalId[task.ExternalTaskId] = task;
+            }
             TaskStatusChanged?.Invoke(task);
             return task;
+        }
+
+        /// <summary>
+        /// 遵循幂等性规则创建或获取搬运任务：
+        /// 1. 若外部 TaskId 已存在且起点终点一致，返回已有任务（幂等成功）；
+        /// 2. 若外部 TaskId 已存在但内容不一致，返回冲突失败；
+        /// 3. 若不存在，创建新任务并入队。
+        /// </summary>
+        public bool TryCreateOrGetTask(
+            Station pickStation,
+            Station dropStation,
+            string externalTaskId,
+            int priority,
+            out WarehouseTask task,
+            out string conflictReason)
+        {
+            if (pickStation == null) throw new ArgumentNullException(nameof(pickStation));
+            if (dropStation == null) throw new ArgumentNullException(nameof(dropStation));
+
+            conflictReason = null;
+            bool isNew = false;
+
+            lock (_lock)
+            {
+                if (!string.IsNullOrWhiteSpace(externalTaskId) && _tasksByExternalId.TryGetValue(externalTaskId, out var existing))
+                {
+                    bool sameContent = existing.PickStation.Id == pickStation.Id &&
+                                       existing.DropStation.Id == dropStation.Id;
+
+                    if (sameContent)
+                    {
+                        task = existing;
+                        return true;
+                    }
+
+                    task = existing;
+                    conflictReason = $"任务 ID '{externalTaskId}' 已存在但起点/终点不匹配 (已存在: {existing.PickStation.Name}->{existing.DropStation.Name}, 本次: {pickStation.Name}->{dropStation.Name})";
+                    return false;
+                }
+
+                task = new WarehouseTask(_nextTaskId++, pickStation, dropStation, priority, externalTaskId);
+                _tasks.Add(task);
+                _tasksByExternalId[task.ExternalTaskId] = task;
+                isNew = true;
+            }
+
+            if (isNew)
+            {
+                TaskStatusChanged?.Invoke(task);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 根据外部全局 TaskId 查询搬运任务。
+        /// </summary>
+        public WarehouseTask GetTaskByExternalId(string externalTaskId)
+        {
+            if (string.IsNullOrWhiteSpace(externalTaskId)) return null;
+            lock (_lock)
+            {
+                return _tasksByExternalId.TryGetValue(externalTaskId, out var task) ? task : null;
+            }
         }
 
         /// <summary>
@@ -54,7 +137,11 @@ namespace WarehouseGridSimulation.Core.Tasks
             IPathPlanner planner,
             Action<SimulatedRobot, WarehouseTask, IReadOnlyList<GridPoint>> onTaskAssigned)
         {
-            var pendingTasks = _tasks.Where(t => t.Status == TaskStatus.Pending).OrderByDescending(t => t.Priority).ToList();
+            List<WarehouseTask> pendingTasks;
+            lock (_lock)
+            {
+                pendingTasks = _tasks.Where(t => t.Status == TaskStatus.Pending).OrderByDescending(t => t.Priority).ToList();
+            }
             if (pendingTasks.Count == 0) return;
 
             foreach (var task in pendingTasks)
@@ -120,9 +207,13 @@ namespace WarehouseGridSimulation.Core.Tasks
             Action<SimulatedRobot, WarehouseTask, IReadOnlyList<GridPoint>> onProceedToDrop,
             Action<SimulatedRobot, WarehouseTask> onTaskCompleted)
         {
-            var activeTasks = _tasks.Where(t => t.Status != TaskStatus.Pending &&
+            List<WarehouseTask> activeTasks;
+            lock (_lock)
+            {
+                activeTasks = _tasks.Where(t => t.Status != TaskStatus.Pending &&
                                                 t.Status != TaskStatus.Completed &&
                                                 t.Status != TaskStatus.Failed).ToList();
+            }
 
             foreach (var task in activeTasks)
             {
@@ -185,7 +276,11 @@ namespace WarehouseGridSimulation.Core.Tasks
             // 处理机器人到达终点时的搬运任务状态转移与路径清空。
             // robot: 到达终点的机器人实体; controller: 机器人的底层运动控制器; logAction: 日志输出委托。
             if (robot == null || !robot.CurrentTaskId.HasValue) return false;
-            var task = _tasks.FirstOrDefault(t => t.Id == robot.CurrentTaskId.Value);
+            WarehouseTask task;
+            lock (_lock)
+            {
+                task = _tasks.FirstOrDefault(t => t.Id == robot.CurrentTaskId.Value);
+            }
             if (task == null) return false;
 
             if (task.Status == TaskStatus.MovingToPick && robot.GridPosition == task.PickStation.Position)

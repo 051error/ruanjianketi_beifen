@@ -12,11 +12,14 @@ namespace WarehouseGridSimulation.Core.Tasks
         public int Priority { get; }
         public string PickStationName { get; }
         public GridPoint PickPosition { get; }
+        public int DropStationId { get; }
         public string DropStationName { get; }
         public GridPoint DropPosition { get; }
         public CargoType Cargo { get; }
         public string CargoCode { get; }
+        public string ExternalTaskId { get; }
         public SortingTaskStatus Status { get; }
+        public string ExternalStatus { get; }
         public string FailureReason { get; }
         public double CreatedTime { get; }
         public double? AssignedTime { get; }
@@ -32,11 +35,14 @@ namespace WarehouseGridSimulation.Core.Tasks
             Priority = task.Priority;
             PickStationName = task.PickStation.Name;
             PickPosition = task.PickStation.Position;
+            DropStationId = task.DropStation.Id;
             DropStationName = task.DropStation.Name;
             DropPosition = task.DropStation.Position;
             Cargo = task.Cargo;
             CargoCode = task.CargoCode;
+            ExternalTaskId = task.ExternalTaskId;
             Status = task.Status;
+            ExternalStatus = task.ExternalStatus;
             FailureReason = task.FailureReason;
             CreatedTime = task.CreatedTime;
             AssignedTime = task.AssignedTime;

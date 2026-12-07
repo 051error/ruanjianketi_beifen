@@ -17,6 +17,26 @@ namespace WarehouseGridSimulation.Core.Tasks
         SortingTaskSnapshot Enqueue(Station pickStation, Station dropStation, CargoType cargo, string cargoCode, int priority, double now);
 
         /// <summary>
+        /// 遵循幂等性规则创建或获取分拣搬运任务：
+        /// 1. 若外部 TaskId 已存在且起点终点一致，返回已有任务（幂等成功）；
+        /// 2. 若外部 TaskId 已存在但内容不一致，返回冲突失败；
+        /// 3. 若不存在，创建新任务并入队。
+        /// </summary>
+        bool TryCreateOrGetTask(
+            Station pickStation,
+            Station dropStation,
+            string externalTaskId,
+            int priority,
+            double now,
+            out SortingTaskSnapshot task,
+            out string conflictReason);
+
+        /// <summary>
+        /// 根据外部全局 TaskId 查询分拣任务快照。
+        /// </summary>
+        SortingTaskSnapshot GetTaskByExternalId(string externalTaskId);
+
+        /// <summary>
         /// 将优先级最高（同级按创建顺序）的待分配任务分给机器人；无可分配任务或机器人已有活动任务时返回 null。
         /// </summary>
         SortingTaskSnapshot TryAssignNext(int robotId, double now);

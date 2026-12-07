@@ -39,11 +39,20 @@ namespace WarehouseGridSimulation.Core.Tasks
         public Station DropStation { get; }
         public CargoType Cargo { get; }
         public string CargoCode { get; }
+        public string ExternalTaskId { get; }
         public int Priority { get; }
 
         public int? AssignedRobotId { get; internal set; }
         public SortingTaskStatus Status { get; internal set; } = SortingTaskStatus.Pending;
         public string FailureReason { get; internal set; }
+
+        public string ExternalStatus => Status switch
+        {
+            SortingTaskStatus.Pending => "Pending",
+            SortingTaskStatus.Completed => "Completed",
+            SortingTaskStatus.Failed => "Failed",
+            _ => "Running"
+        };
 
         public double CreatedTime { get; }
         public double? AssignedTime { get; internal set; }
@@ -53,13 +62,14 @@ namespace WarehouseGridSimulation.Core.Tasks
         public float UnloadingDurationRequired { get; set; } = 2.0f;
         public float CurrentStationTimer { get; internal set; } = 0f;
 
-        internal SortingTask(int taskId, Station pickStation, Station dropStation, CargoType cargo, string cargoCode, int priority, double createdTime)
+        internal SortingTask(int taskId, Station pickStation, Station dropStation, CargoType cargo, string cargoCode, int priority, double createdTime, string externalTaskId = null)
         {
             TaskId = taskId;
             PickStation = pickStation;
             DropStation = dropStation;
             Cargo = cargo;
             CargoCode = cargoCode;
+            ExternalTaskId = string.IsNullOrWhiteSpace(externalTaskId) ? (string.IsNullOrWhiteSpace(cargoCode) ? taskId.ToString() : cargoCode) : externalTaskId;
             Priority = priority;
             CreatedTime = createdTime;
         }

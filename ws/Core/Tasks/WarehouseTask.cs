@@ -22,6 +22,7 @@ namespace WarehouseGridSimulation.Core.Tasks
     public class WarehouseTask
     {
         public int Id { get; }
+        public string ExternalTaskId { get; }
         public Station PickStation { get; }
         public Station DropStation { get; }
         public int Priority { get; set; }
@@ -34,14 +35,26 @@ namespace WarehouseGridSimulation.Core.Tasks
         public float LoadingTimeSeconds { get; set; } = 1.0f;
         public float UnloadingTimeSeconds { get; set; } = 1.0f;
 
-        public WarehouseTask(int id, Station pickStation, Station dropStation, int priority = 1)
+        /// <summary>
+        /// 对外呈现的粗粒度任务状态 (Pending, Running, Completed, Failed)。
+        /// </summary>
+        public string ExternalStatus => Status switch
+        {
+            TaskStatus.Pending => "Pending",
+            TaskStatus.Completed => "Completed",
+            TaskStatus.Failed => "Failed",
+            _ => "Running"
+        };
+
+        public WarehouseTask(int id, Station pickStation, Station dropStation, int priority = 1, string externalTaskId = null)
         {
             Id = id;
+            ExternalTaskId = string.IsNullOrWhiteSpace(externalTaskId) ? id.ToString() : externalTaskId;
             PickStation = pickStation;
             DropStation = dropStation;
             Priority = priority;
         }
 
-        public override string ToString() => $"[Task #{Id} P{Priority}: {PickStation?.Name}->{DropStation?.Name} ({Status}) Robot={AssignedRobotId}]";
+        public override string ToString() => $"[Task #{Id} ({ExternalTaskId}) P{Priority}: {PickStation?.Name}->{DropStation?.Name} ({Status}) Robot={AssignedRobotId}]";
     }
 }

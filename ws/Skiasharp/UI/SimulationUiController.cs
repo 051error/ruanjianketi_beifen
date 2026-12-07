@@ -60,6 +60,7 @@ namespace WarehouseGridSimulation.Skia.UI
             // 切换运行模式并应用对应的初始状态。
             // mode: 要进入的运行模式；defaultRobotCount: 初次进入多机或分拣模式时的默认数量。
             CurrentMode = mode;
+            _app.CurrentMode = mode;
             _multiRobotPresenter.Mode = mode;
             if (mode == SimulationMode.SingleRobot)
             {

@@ -55,7 +55,7 @@ namespace WarehouseGridSimulation.Core.Engine
                     SortingStage = r.SortingStage,
                     CurrentTaskId = r.CurrentTaskId,
                     HasCollided = r.HasCollided,
-                    CurrentPath = mc?.CurrentPath?.ToList() ?? new List<GridPoint>(),
+                    CurrentPath = mc?.CurrentPath ?? System.Array.Empty<GridPoint>(),
                     CurrentTargetIndex = mc?.CurrentTargetIndex ?? 0,
                     AuthorizedIndex = mc?.AuthorizedIndex ?? 0,
                     TargetGrid = mc?.CurrentTargetGrid,

@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WES 仓储搬运任务协同终端</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app-container">
+        <header class="header">
+            <div class="header-left">
+                <h1>WES 仓储搬运执行系统 <span class="badge-version">v1.0 仿真版</span></h1>
+                <p class="subtitle">与 RCS 协同调度，下发搬运任务并全周期追踪状态</p>
+            </div>
+            <div class="header-right">
+                <span class="status-indicator live"></span>
+                <span id="connStatus">系统运行中</span>
+            </div>
+        </header>
+
+        <main class="main-content">
+            <!-- 任务创建卡片 -->
+            <section class="card">
+                <div class="card-header space-between">
+                    <div>
+                        <h2>新建 Move 搬运任务</h2>
+                        <span class="tip-tag" style="background: #e0f2fe; color: #0369a1; font-weight: 600;">分拣模式专属</span>
+                        <span class="subtext" id="stationCountText">地图站点载入中...</span>
+                    </div>
+                    <div>
+                        <button type="button" class="btn btn-sm btn-secondary" onclick="loadStations(true)">🔄 同步地图站点</button>
+                    </div>
+                </div>
+                <form id="createTaskForm" class="task-form">
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="sourceInput">搬运起点 (Source):</label>
+                            <div style="display: flex; gap: 6px;">
+                                <select id="sourceSelect" onchange="onSourceSelectChange(this)" style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; max-width: 140px;">
+                                    <option value="">-- 选择起点 --</option>
+                                </select>
+                                <input type="text" id="sourceInput" placeholder="输入名称或ID" value="上货区" required style="flex: 1;" />
+                            </div>
+                            <div class="preset-links" id="sourcePresets">
+                                快捷:
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="destInput">搬运终点 (Destination):</label>
+                            <div style="display: flex; gap: 6px;">
+                                <select id="destSelect" onchange="onDestSelectChange(this)" style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; max-width: 140px;">
+                                    <option value="">-- 选择终点 --</option>
+                                </select>
+                                <input type="text" id="destInput" placeholder="输入名称或ID" value="卸货区-1" required style="flex: 1;" />
+                            </div>
+                            <div class="preset-links" id="destPresets">
+                                快捷:
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="taskIdInput">自定义 TaskId (可选):</label>
+                            <input type="text" id="taskIdInput" placeholder="留空则自动生成" />
+                            <div class="preset-links">
+                                <span>支持幂等性验证</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="form-actions" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;">
+                        <div style="display: flex; gap: 10px; align-items: center;">
+                            <button type="submit" class="btn btn-primary" id="btnSubmit">
+                                <span class="btn-text">下发 1 个搬运任务</span>
+                            </button>
+                            <button type="button" class="btn btn-secondary" onclick="generateRandomTask()">
+                                随机生成站点
+                            </button>
+                            <span id="formFeedback" class="form-feedback"></span>
+                        </div>
+
+                        <!-- 持续派发控制模块 (WES 与 RCS 调度解耦) -->
+                        <div class="continuous-dispatch-box" style="display: flex; gap: 8px; align-items: center; background: #f8fafc; padding: 6px 12px; border-radius: 6px; border: 1px solid #e2e8f0;">
+                            <span style="font-size: 13px; font-weight: 600; color: #334155;">持续派发模式:</span>
+                            <select id="selContinuousInterval" style="padding: 4px 8px; border-radius: 4px; border: 1px solid #cbd5e1; font-size: 12px;">
+                                <option value="1.5">每 1.5 秒/单</option>
+                                <option value="2.5">每 2.5 秒/单</option>
+                                <option value="3.5" selected>每 3.5 秒/单</option>
+                                <option value="5.0">每 5.0 秒/单</option>
+                            </select>
+                            <button type="button" class="btn btn-sm btn-secondary" id="btnToggleContinuous" onclick="toggleContinuousDispatch()" style="font-weight: 600;">
+                                ▶ 开启持续派发
+                            </button>
+                            <span id="continuousStatusBadge" class="badge-status" style="background: #f1f5f9; color: #64748b; font-size: 11px;">未开启</span>
+                        </div>
+                    </div>
+                </form>
+            </section>
+
+            <!-- 任务看板列表 -->
+            <section class="card">
+                <div class="card-header space-between">
+                    <div>
+                        <h2>任务监控看板</h2>
+                        <span class="subtext" id="taskCountText">共 0 条任务</span>
+                    </div>
+                    <div class="table-actions">
+                        <label class="auto-refresh-label">
+                            <input type="checkbox" id="chkAutoRefresh" checked /> 自动同步 (1s)
+                        </label>
+                        <button class="btn btn-sm" onclick="loadTasks()">立即刷新</button>
+                    </div>
+                </div>
+
+                <div class="table-container">
+                    <table class="task-table" id="tasksTable">
+                        <thead>
+                            <tr>
+                                <th style="width: 220px;">任务 ID (TaskId)</th>
+                                <th style="width: 90px;">类型</th>
+                                <th style="width: 140px;">搬运起点</th>
+                                <th style="width: 140px;">搬运终点</th>
+                                <th style="width: 120px;">当前状态</th>
+                                <th>错误 / 执行信息</th>
+                                <th style="width: 160px;">更新时间</th>
+                            </tr>
+                        </thead>
+                        <tbody id="taskTableBody">
+                            <tr>
+                                <td colspan="7" class="empty-cell">正在载入任务列表...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="card-footer">
+                    <p class="note">说明：当前 WES 搬运任务专用于 RCS【分拣模式】。已实现与 RCS 完全解耦——<strong>WES 下发多少任务，RCS 就只分配执行多少个</strong>。单次下发仅派发 1 个任务，执行完毕小车自动回等待区停靠待命；开启【持续派发模式】时，WES 将按照设定间隔持续向 RCS 发单，形成持续流水线作业。</p>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

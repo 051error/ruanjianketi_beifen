@@ -60,6 +60,23 @@ namespace WarehouseGridSimulation.Core.Collision
     {
         private readonly HashSet<string> _activeContactKeys = new HashSet<string>();
 
+        private struct RobotBound
+        {
+            public int Index;
+            public float MinX;
+            public float MaxX;
+            public float MinY;
+            public float MaxY;
+        }
+
+        private sealed class BoundsComparer : IComparer<RobotBound>
+        {
+            public static readonly BoundsComparer Instance = new BoundsComparer();
+            public int Compare(RobotBound a, RobotBound b) => a.MinX.CompareTo(b.MinX);
+        }
+
+        private RobotBound[] _bounds = new RobotBound[32];
+
         public int TotalCollisionCount { get; private set; } = 0;
 
         public List<CollisionEvent> UpdateCollisions(
@@ -181,55 +198,112 @@ namespace WarehouseGridSimulation.Core.Collision
                 }
             }
 
-            // 2. 机器人与机器人碰撞检测 (静态包络圆重叠 + 扫掠检测)
-            for (int i = 0; i < robots.Count; i++)
+            // 2. 机器人与机器人碰撞检测 (基于一维轴向剪枝 Sweep-and-Prune 与平方距离粗筛加速)
+            int robotCount = robots.Count;
+            if (robotCount > 1)
             {
-                var r1 = robots[i];
-                for (int j = i + 1; j < robots.Count; j++)
+                if (_bounds.Length < robotCount)
                 {
-                    var r2 = robots[j];
+                    Array.Resize(ref _bounds, Math.Max(robotCount * 2, 32));
+                }
 
-                    float combinedRadius = r1.Config.CollisionRadius + r2.Config.CollisionRadius;
-                    float currentDist = r1.Position.DistanceTo(r2.Position);
+                for (int i = 0; i < robotCount; i++)
+                {
+                    var r = robots[i];
+                    float radius = r.Config.CollisionRadius;
+                    float px = r.Position.X;
+                    float py = r.Position.Y;
+                    float ppx = r.PreviousPosition.X;
+                    float ppy = r.PreviousPosition.Y;
 
-                    if (currentDist < combinedRadius)
+                    _bounds[i] = new RobotBound
                     {
-                        collisionList.Add(new CollisionEvent(
-                            simTime,
-                            CollisionType.RobotWithRobot,
-                            r1.Id,
-                            r2.Id,
-                            null,
-                            r1.Position,
-                            $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 发生车身碰撞 (中心距 {currentDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
-                    }
-                    else
+                        Index = i,
+                        MinX = Math.Min(px, ppx) - radius,
+                        MaxX = Math.Max(px, ppx) + radius,
+                        MinY = Math.Min(py, ppy) - radius,
+                        MaxY = Math.Max(py, ppy) + radius
+                    };
+                }
+
+                Array.Sort(_bounds, 0, robotCount, BoundsComparer.Instance);
+
+                for (int i = 0; i < robotCount; i++)
+                {
+                    int idx1 = _bounds[i].Index;
+                    float maxX1 = _bounds[i].MaxX;
+                    float minY1 = _bounds[i].MinY;
+                    float maxY1 = _bounds[i].MaxY;
+
+                    for (int j = i + 1; j < robotCount; j++)
                     {
-                        // 扫掠碰撞检测：检查前一帧与当前帧两车线段间的最短距离，防止一步跨越穿越碰撞
-                        float prevDist = r1.PreviousPosition.DistanceTo(r2.PreviousPosition);
-                        // 当两车相对高速移动且中途可能交错
-                        if (prevDist > combinedRadius && currentDist > combinedRadius)
+                        if (_bounds[j].MinX > maxX1)
                         {
-                            // 计算两车在步长中点 (t = 0.5) 时的近似中心距离
-                            float midX1 = (r1.PreviousPosition.X + r1.Position.X) * 0.5f;
-                            float midY1 = (r1.PreviousPosition.Y + r1.Position.Y) * 0.5f;
-                            float midX2 = (r2.PreviousPosition.X + r2.Position.X) * 0.5f;
-                            float midY2 = (r2.PreviousPosition.Y + r2.Position.Y) * 0.5f;
+                            break;
+                        }
 
-                            float dxMid = midX1 - midX2;
-                            float dyMid = midY1 - midY2;
-                            float midDist = (float)Math.Sqrt(dxMid * dxMid + dyMid * dyMid);
+                        if (_bounds[j].MinY > maxY1 || _bounds[j].MaxY < minY1)
+                        {
+                            continue;
+                        }
 
-                            if (midDist < combinedRadius)
+                        int idx2 = _bounds[j].Index;
+                        int firstIdx = Math.Min(idx1, idx2);
+                        int secondIdx = Math.Max(idx1, idx2);
+                        var r1 = robots[firstIdx];
+                        var r2 = robots[secondIdx];
+
+                        float combinedRadius = r1.Config.CollisionRadius + r2.Config.CollisionRadius;
+                        float combinedRadiusSq = combinedRadius * combinedRadius;
+
+                        float dx = r1.Position.X - r2.Position.X;
+                        float dy = r1.Position.Y - r2.Position.Y;
+                        float distSq = dx * dx + dy * dy;
+
+                        if (distSq < combinedRadiusSq)
+                        {
+                            float currentDist = (float)Math.Sqrt(distSq);
+                            collisionList.Add(new CollisionEvent(
+                                simTime,
+                                CollisionType.RobotWithRobot,
+                                r1.Id,
+                                r2.Id,
+                                null,
+                                r1.Position,
+                                $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 发生车身碰撞 (中心距 {currentDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
+                        }
+                        else
+                        {
+                            // 扫掠碰撞检测：检查前一帧与当前帧两车线段间的最短距离，防止一步跨越穿越碰撞
+                            float prevDx = r1.PreviousPosition.X - r2.PreviousPosition.X;
+                            float prevDy = r1.PreviousPosition.Y - r2.PreviousPosition.Y;
+                            float prevDistSq = prevDx * prevDx + prevDy * prevDy;
+
+                            // 当两车相对高速移动且中途可能交错
+                            if (prevDistSq > combinedRadiusSq && distSq > combinedRadiusSq)
                             {
-                                collisionList.Add(new CollisionEvent(
-                                    simTime,
-                                    CollisionType.RobotWithRobot,
-                                    r1.Id,
-                                    r2.Id,
-                                    null,
-                                    r1.Position,
-                                    $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 在步长内发生扫掠交错碰撞 (中点距 {midDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
+                                // 计算两车在步长中点 (t = 0.5) 时的近似中心距离
+                                float midX1 = (r1.PreviousPosition.X + r1.Position.X) * 0.5f;
+                                float midY1 = (r1.PreviousPosition.Y + r1.Position.Y) * 0.5f;
+                                float midX2 = (r2.PreviousPosition.X + r2.Position.X) * 0.5f;
+                                float midY2 = (r2.PreviousPosition.Y + r2.Position.Y) * 0.5f;
+
+                                float dxMid = midX1 - midX2;
+                                float dyMid = midY1 - midY2;
+                                float midDistSq = dxMid * dxMid + dyMid * dyMid;
+
+                                if (midDistSq < combinedRadiusSq)
+                                {
+                                    float midDist = (float)Math.Sqrt(midDistSq);
+                                    collisionList.Add(new CollisionEvent(
+                                        simTime,
+                                        CollisionType.RobotWithRobot,
+                                        r1.Id,
+                                        r2.Id,
+                                        null,
+                                        r1.Position,
+                                        $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 在步长内发生扫掠交错碰撞 (中点距 {midDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
+                                }
                             }
                         }
                     }

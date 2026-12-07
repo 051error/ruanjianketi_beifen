@@ -15,6 +15,20 @@ namespace WarehouseGridSimulation.Core.App
     }
 
     /// <summary>
+    /// 对外统一呈现的任务信息。
+    /// </summary>
+    public class ExternalTaskInfo
+    {
+        public string TaskId { get; set; }
+        public string Source { get; set; }
+        public string Destination { get; set; }
+        public string Status { get; set; }
+        public string InternalStatus { get; set; }
+        public int? AssignedRobotId { get; set; }
+        public string FailureReason { get; set; }
+    }
+
+    /// <summary>
     /// 表示供应用界面读取的仿真运行状态。
     /// </summary>
     public readonly record struct SimulationStatus(

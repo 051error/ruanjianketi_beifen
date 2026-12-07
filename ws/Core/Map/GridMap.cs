@@ -75,6 +75,28 @@ namespace WarehouseGridSimulation.Core.Map
             return station;
         }
 
+        /// <summary>
+        /// 根据站点名称或数字编号查找仓储站点。
+        /// 规则：优先按名称精确匹配（忽略大小写）；若未匹配且输入为数字，按站点 ID 匹配。
+        /// </summary>
+        public Station FindStation(string nameOrId)
+        {
+            if (string.IsNullOrWhiteSpace(nameOrId)) return null;
+            string trimmed = nameOrId.Trim();
+
+            // 1. 优先按名称匹配
+            var byName = _stations.Values.FirstOrDefault(s => string.Equals(s.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+            if (byName != null) return byName;
+
+            // 2. 若输入为纯数字，按数字 ID 匹配
+            if (int.TryParse(trimmed, out int id) && _stations.TryGetValue(id, out var byId))
+            {
+                return byId;
+            }
+
+            return null;
+        }
+
         public (float X, float Y) GridToWorldCenter(GridPoint point)
         {
             return ((point.X + 0.5f) * CellSizeMeters, (point.Y + 0.5f) * CellSizeMeters);

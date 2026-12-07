@@ -584,6 +584,7 @@ namespace WarehouseGridSimulation.Skia.UI
                         {
                             robot.SortingStage = SortingTaskStatus.MovingToPick;
                             robot.IsWaitingForTask = true;
+                            _app.Engine?.SortingCoordinator?.ClearPendingReturn(robot.Id);
                             _sortingNavigatingToWaitingTargets.Remove(robot.Id);
                             _pendingWaitingPlanningRobots.Remove(robot.Id);
                             // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞安全排队推进)
@@ -849,6 +850,7 @@ namespace WarehouseGridSimulation.Skia.UI
                     {
                         simRobot.SortingStage = SortingTaskStatus.MovingToPick;
                         simRobot.IsWaitingForTask = true;
+                        _app.Engine?.SortingCoordinator?.ClearPendingReturn(reached.RobotId);
                         _sortingNavigatingToWaitingTargets.Remove(reached.RobotId);
                         _pendingWaitingPlanningRobots.Remove(reached.RobotId);
                         _waitingReturnPlanningCooldownUntil.Remove(reached.RobotId);

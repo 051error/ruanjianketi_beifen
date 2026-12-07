@@ -1485,7 +1485,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             if (_gridRobotStatus == null || !_gridRobotStatus.Visible) return;
 
             _robotListUpdateTickCounter++;
-            if (!force && _robotListUpdateTickCounter % 4 != 0) return;
+            if (!force && _robotListUpdateTickCounter % 16 != 0) return;
 
             var robots = _app.Robots;
             var multiTargets = _uiController.MultiTargets;

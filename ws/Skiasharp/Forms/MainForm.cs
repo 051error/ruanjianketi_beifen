@@ -24,6 +24,7 @@ namespace WarehouseGridSimulation.Skia.Forms
         private readonly ViewportController _viewport;
         private readonly Timer _renderTimer;
         private readonly Stopwatch _stopwatch;
+        private readonly WarehouseGridSimulation.Skia.Http.RcsHttpServer _httpServer;
 
         private SkiaCanvasControl _skiaCanvas;
         private double _lastPaintSeconds = -1.0;
@@ -65,22 +66,28 @@ namespace WarehouseGridSimulation.Skia.Forms
             _stopwatch = Stopwatch.StartNew();
             _renderTimer = new Timer { Interval = 16 };
             _renderTimer.Tick += OnRenderTimerTick;
+
+            // 初始化内嵌轻量 HTTP 服务，监听来自 WES 的搬运任务调度
+            _httpServer = new WarehouseGridSimulation.Skia.Http.RcsHttpServer(_app, 5000);
         }
 
         protected override void OnShown(EventArgs e)
         {
-            // 窗体显示后居中地图并启动刷新计时器。
+            // 窗体显示后居中地图并启动刷新计时器、物理仿真与 HTTP 监听
             base.OnShown(e);
             CenterGridInView();
             _skiaCanvas?.Focus();
             _renderTimer.Start();
+            _app.Start();
+            _ = _httpServer?.StartAsync();
         }
 
         protected override void Dispose(bool disposing)
         {
-            // 释放窗口、渲染器和仿真资源。
+            // 释放窗口、渲染器、HTTP 宿主和仿真资源。
             if (disposing)
             {
+                _httpServer?.Dispose();
                 _renderTimer?.Dispose();
                 _uiController?.Dispose();
                 _renderer?.Dispose();

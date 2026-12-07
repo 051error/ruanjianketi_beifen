@@ -56,6 +56,12 @@ namespace WarehouseGridSimulation.Core.Tasks
         void SetNavigationPlanner(IMultiAgentPathPlanner navigationPlanner);
         void SetEnabled(bool enabled);
         bool IsEnabled { get; }
+
+        /// <summary>
+        /// 是否允许系统后台自动无脑生成虚拟补单任务。默认关闭以严格与 WES 任务解耦（下发多少执行多少）。
+        /// </summary>
+        bool AutoGenerateTasksEnabled { get; set; }
+
         void EnsurePendingTasks(SimulationEngine engine, int targetPendingCount);
         void Tick(float dt, double simulationTime, IReadOnlyList<SimulatedRobot> robots);
         void DispatchQueueHead(SimulationEngine engine);
@@ -63,6 +69,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         SortingReturnNavigationDiagnostic GetReturnNavigationDiagnostic(int robotId);
         event Action<SortingNavigationRequest> NavigationRequested;
         GridPoint? GetPendingReturnTarget(int robotId);
+        void ClearPendingReturn(int robotId);
         void MarkPlanningStarted(int robotId, long requestId);
         void ReportNavigationResult(int robotId, long requestId, bool success);
     }
@@ -86,6 +93,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         private readonly Dictionary<int, double> _nextNavigationRetryWallClockTimes = new Dictionary<int, double>();
 
         public bool IsEnabled { get; private set; }
+        public bool AutoGenerateTasksEnabled { get; set; } = true;
 
         public event Action<SortingNavigationRequest> NavigationRequested;
 
@@ -125,6 +133,14 @@ namespace WarehouseGridSimulation.Core.Tasks
             // Returns the waiting-grid target reserved for an in-flight return request.
             // robotId: Robot whose pending return target is requested.
             return _pendingReturnTargets.TryGetValue(robotId, out var target) ? target : null;
+        }
+
+        public void ClearPendingReturn(int robotId)
+        {
+            // 清理指定机器人的返航挂起标记、预留目标与诊断记录，防止跨任务状态泄漏。
+            _pendingReturnRobots.Remove(robotId);
+            _pendingReturnTargets.Remove(robotId);
+            _returnNavigationDiagnostics.Remove(robotId);
         }
 
         public SortingReturnNavigationDiagnostic GetReturnNavigationDiagnostic(int robotId)
@@ -206,9 +222,7 @@ namespace WarehouseGridSimulation.Core.Tasks
             {
                 if (router.IsInWaitingZone(robot.ConfirmedGrid) && robot.LinearVelocity <= robot.Config.SpeedTolerance && (!robot.Controller.HasPath || robot.Controller.IsPathCompleted))
                 {
-                    _pendingReturnRobots.Remove(robot.Id);
-                    _pendingReturnTargets.Remove(robot.Id);
-                    _returnNavigationDiagnostics.Remove(robot.Id);
+                    ClearPendingReturn(robot.Id);
                     robot.SortingStage = SortingTaskStatus.MovingToPick;
                     robot.IsWaitingForTask = true;
                     var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
@@ -262,6 +276,7 @@ namespace WarehouseGridSimulation.Core.Tasks
             _taskManager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, engine.SimulationTime);
             robot.IsWaitingForTask = false;
             robot.CurrentTaskId = task.TaskId;
+            ClearPendingReturn(robot.Id);
             if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
             {
                 var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
@@ -274,6 +289,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         {
             // Keeps a configured number of pending tasks available for the sorting queue.
             // engine: Current simulation engine; targetPendingCount: Minimum pending task count to maintain.
+            if (!AutoGenerateTasksEnabled) return;
             if (engine?.Map == null || targetPendingCount <= 0) return;
             var pickStations = engine.Map.PickStations.ToList();
             var dropStations = engine.Map.DropStations.ToList();
@@ -283,7 +299,10 @@ namespace WarehouseGridSimulation.Core.Tasks
             while (pendingCount < targetPendingCount)
             {
                 var pick = pickStations[_random.Next(pickStations.Count)];
-                var drop = dropStations[_random.Next(dropStations.Count)];
+                var availableDrops = dropStations.Where(d => !_taskManager.LockManager.IsStationLocked(d.Id)).ToList();
+                var drop = availableDrops.Count > 0
+                    ? availableDrops[_random.Next(availableDrops.Count)]
+                    : dropStations[_random.Next(dropStations.Count)];
                 var cargo = (CargoType)_random.Next(0, 5);
                 _taskManager.Enqueue(pick, drop, cargo, $"SKU-{(char)('A' + _random.Next(0, 26))}-{_random.Next(100, 999)}", 1, engine.SimulationTime);
                 pendingCount++;
@@ -303,11 +322,19 @@ namespace WarehouseGridSimulation.Core.Tasks
 
             foreach (var robot in robots)
             {
+                // 工位离场锁释放核验：无条件执行，只要小车确认离开原工位，立刻释放对应工位独占锁
+                _taskManager.CheckStationExitAndReleaseLock(robot);
+
+                // 生命周期一致性自愈守卫：若小车已有任务、持有货物、或已进入 MovingToPick，旧返航挂起状态必须彻底清除
+                if (robot.SortingStage != SortingTaskStatus.MovingToWait || robot.CurrentTaskId.HasValue || robot.HasCargo)
+                {
+                    ClearPendingReturn(robot.Id);
+                }
+
                 if (!tasksByRobot.TryGetValue(robot.Id, out var task)) continue;
 
                 AdvanceArrivalPhase(task, robot, simulationTime);
                 _taskManager.TickStationDwell(dt, robot, simulationTime);
-                _taskManager.CheckStationExitAndReleaseLock(robot);
             }
 
             var updatedTaskSnapshots = _taskManager.GetSnapshots();
@@ -322,6 +349,7 @@ namespace WarehouseGridSimulation.Core.Tasks
                     robot.CurrentTaskId = null;
                     robot.SortingStage = SortingTaskStatus.MovingToWait;
                     robot.IsWaitingForTask = false;
+                    ClearPendingReturn(robot.Id);
                 }
             }
         }
