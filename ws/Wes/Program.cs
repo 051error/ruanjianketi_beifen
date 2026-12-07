@@ -7,6 +7,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using WarehouseGridSimulation.Wes.Models;
 using WarehouseGridSimulation.Wes.Services;
+using WarehouseGridSimulation.Wes.Services.Grpc;
+using WarehouseGridSimulation.Wes.Services.Sockets;
 
 namespace WarehouseGridSimulation.Wes
 {
@@ -19,23 +21,32 @@ namespace WarehouseGridSimulation.Wes
             // 注册 WES 核心服务
             builder.Services.AddSingleton<IWesTaskRepository, InMemoryWesTaskRepository>();
 
-            // RCS 客户端注册：支持 Mock 与真实 HTTP 客户端灵活切换
-            bool useMock = builder.Configuration.GetValue<bool>("Rcs:UseMock", false);
-            if (useMock)
-            {
-                builder.Services.AddSingleton<IRcsTaskClient, MockRcsTaskClient>();
-            }
-            else
-            {
-                string rcsBaseUrl = builder.Configuration.GetValue<string>("Rcs:BaseUrl") ?? "http://localhost:5000";
-                int timeoutSeconds = builder.Configuration.GetValue<int>("Rcs:TimeoutSeconds", 5);
+            // 注册三类 RCS 通信客户端：HTTP (5000), TCP (5001), UDP (5002)
+            string rcsBaseUrl = builder.Configuration.GetValue<string>("Rcs:BaseUrl") ?? "http://localhost:5000";
+            int timeoutSeconds = builder.Configuration.GetValue<int>("Rcs:TimeoutSeconds", 5);
 
-                builder.Services.AddHttpClient<IRcsTaskClient, HttpRcsTaskClient>(client =>
-                {
-                    client.BaseAddress = new Uri(rcsBaseUrl.TrimEnd('/') + "/");
-                    client.Timeout = TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds));
-                });
-            }
+            builder.Services.AddHttpClient<HttpRcsTaskClient>(client =>
+            {
+                client.BaseAddress = new Uri(rcsBaseUrl.TrimEnd('/') + "/");
+                client.Timeout = TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds));
+            });
+
+            builder.Services.AddSingleton<TcpRcsTaskClient>();
+            builder.Services.AddSingleton<UdpRcsTaskClient>();
+
+            // 注册支持运行时动态切换的协议路由器
+            string defaultProto = builder.Configuration.GetValue<string>("Rcs:DefaultProtocol") ?? "Http";
+            builder.Services.AddSingleton<WarehouseGridSimulation.Wes.Services.Sockets.ProtocolRoutingRcsClient>(sp =>
+            {
+                var http = sp.GetRequiredService<HttpRcsTaskClient>();
+                var tcp = sp.GetRequiredService<TcpRcsTaskClient>();
+                var udp = sp.GetRequiredService<UdpRcsTaskClient>();
+                return new WarehouseGridSimulation.Wes.Services.Sockets.ProtocolRoutingRcsClient(http, tcp, udp, defaultProto);
+            });
+            builder.Services.AddSingleton<WarehouseGridSimulation.Wes.Services.Sockets.IProtocolRoutingRcsClient>(sp => sp.GetRequiredService<WarehouseGridSimulation.Wes.Services.Sockets.ProtocolRoutingRcsClient>());
+            builder.Services.AddSingleton<IRcsTaskClient>(sp => sp.GetRequiredService<WarehouseGridSimulation.Wes.Services.Sockets.ProtocolRoutingRcsClient>());
+
+            builder.Services.AddSingleton<IGrpcRobotMonitorClient, GrpcRobotMonitorClient>();
 
             builder.Services.AddScoped<IWesTaskService, WesTaskService>();
 
@@ -52,6 +63,34 @@ namespace WarehouseGridSimulation.Wes
             // 静态文件与 SPA 界面支持
             app.UseDefaultFiles();
             app.UseStaticFiles();
+
+            // 协议切换与状态 API
+            app.MapGet("/api/protocol", (WarehouseGridSimulation.Wes.Services.Sockets.IProtocolRoutingRcsClient protoClient) =>
+            {
+                return Results.Ok(new
+                {
+                    protocol = protoClient.ActiveProtocol.ToString(),
+                    protocolName = protoClient.ActiveProtocolName,
+                    port = protoClient.ActivePort,
+                    available = new[] { "Http", "Tcp", "Udp" }
+                });
+            });
+
+            app.MapPost("/api/protocol", (string type, WarehouseGridSimulation.Wes.Services.Sockets.IProtocolRoutingRcsClient protoClient) =>
+            {
+                if (Enum.TryParse<WarehouseGridSimulation.Wes.Services.Sockets.RcsProtocolType>(type, true, out var parsed))
+                {
+                    protoClient.ActiveProtocol = parsed;
+                    return Results.Ok(new
+                    {
+                        success = true,
+                        protocol = protoClient.ActiveProtocol.ToString(),
+                        protocolName = protoClient.ActiveProtocolName,
+                        port = protoClient.ActivePort
+                    });
+                }
+                return Results.BadRequest(new { error = $"不支持的协议类型: {type}，支持: Http, Tcp, Udp" });
+            });
 
             // 持续派发控制 API
             app.MapGet("/api/dispatch/continuous/status", (IContinuousDispatchService dispatchService) =>
@@ -73,6 +112,12 @@ namespace WarehouseGridSimulation.Wes
             });
 
             // API 路由
+            app.MapGet("/api/robots", async (IGrpcRobotMonitorClient grpcClient) =>
+            {
+                var result = await grpcClient.GetRobotStatusListAsync();
+                return Results.Ok(result);
+            });
+
             app.MapGet("/api/stations", async (IRcsTaskClient rcsClient) =>
             {
                 var stations = await rcsClient.GetStationsAsync();

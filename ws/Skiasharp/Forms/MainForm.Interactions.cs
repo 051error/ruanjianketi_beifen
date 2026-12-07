@@ -280,12 +280,25 @@ namespace WarehouseGridSimulation.Skia.Forms
             int priority = random.Next(1, 4);
 
             _uiController.SortingTaskManager.Enqueue(pick, drop, cargo, skuCode, priority, _app.Engine?.SimulationTime ?? 0.0);
+
+            // 若尚未启动分拣协同，自动触发启动分拣推进
+            if (!_uiController.IsMultiNavigating || _uiController.IsNavigationPaused)
+            {
+                HandleStartSortingNavigation();
+            }
+
+            // 自动切到任务看板页并强制刷新，方便操作员即刻观察任务状态
+            if (_tabSortingBottom != null && _tabSortingTasks != null)
+            {
+                _tabSortingBottom.SelectedTab = _tabSortingTasks;
+            }
             UpdateSortingTaskList(true);
         }
 
         private void HandleClearCompletedSortingTasks()
         {
             // 清理已结束的分拣任务并刷新任务看板。
+            _uiController.SortingTaskManager?.ClearCompleted();
             UpdateSortingTaskList(true);
         }
 

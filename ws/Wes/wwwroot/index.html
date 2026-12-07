@@ -13,9 +13,22 @@
                 <h1>WES 仓储搬运执行系统 <span class="badge-version">v1.0 仿真版</span></h1>
                 <p class="subtitle">与 RCS 协同调度，下发搬运任务并全周期追踪状态</p>
             </div>
-            <div class="header-right">
-                <span class="status-indicator live"></span>
-                <span id="connStatus">系统运行中</span>
+            <div class="header-right" style="display: flex; align-items: center; gap: 16px;">
+                <!-- 通信协议切换控制器 (HTTP / TCP / UDP 实时无缝切换) -->
+                <div style="display: flex; align-items: center; gap: 6px; background: #f8fafc; padding: 4px 10px; border-radius: 6px; border: 1px solid #e2e8f0;">
+                    <label for="selProtocol" style="font-weight: 600; font-size: 12px; color: #475569;">通信协议:</label>
+                    <select id="selProtocol" onchange="onProtocolChange(this)" style="padding: 3px 8px; border-radius: 4px; border: 1px solid #cbd5e1; font-size: 12px; font-weight: 600; background: #fff; cursor: pointer;">
+                        <option value="Http">🌐 HTTP (5000 端口)</option>
+                        <option value="Tcp">⚡ TCP (5001 端口)</option>
+                        <option value="Udp">🚀 UDP (5002 端口)</option>
+                    </select>
+                    <span id="protoBadge" class="badge-status" style="background: #e0f2fe; color: #0369a1; font-size: 11px;">HTTP:5000</span>
+                </div>
+
+                <div style="display: flex; align-items: center; gap: 6px;">
+                    <span class="status-indicator live"></span>
+                    <span id="connStatus">系统运行中</span>
+                </div>
             </div>
         </header>
 
@@ -136,6 +149,47 @@
 
                 <div class="card-footer">
                     <p class="note">说明：当前 WES 搬运任务专用于 RCS【分拣模式】。已实现与 RCS 完全解耦——<strong>WES 下发多少任务，RCS 就只分配执行多少个</strong>。单次下发仅派发 1 个任务，执行完毕小车自动回等待区停靠待命；开启【持续派发模式】时，WES 将按照设定间隔持续向 RCS 发单，形成持续流水线作业。</p>
+                </div>
+            </section>
+
+            <!-- 机器人实时监控卡片 (gRPC 高性能通道) -->
+            <section class="card">
+                <div class="card-header space-between">
+                    <div>
+                        <h2>分拣机群实时状态监控</h2>
+                        <span class="tip-tag" style="background: #fdf2f8; color: #be185d; font-weight: 600;">gRPC :5003</span>
+                        <span class="subtext" id="robotCountText">正在连接 gRPC...</span>
+                    </div>
+                    <div class="table-actions">
+                        <button class="btn btn-sm" onclick="loadRobots()">立即刷新机群</button>
+                    </div>
+                </div>
+
+                <div class="table-container">
+                    <table class="task-table" id="robotsTable">
+                        <thead>
+                            <tr>
+                                <th style="width: 70px;">车号</th>
+                                <th style="width: 100px;">当前状态</th>
+                                <th style="width: 100px;">栅格坐标</th>
+                                <th style="width: 140px;">物理位置 (X, Y)</th>
+                                <th>当前目标</th>
+                                <th style="width: 90px;">速度 (m/s)</th>
+                                <th style="width: 80px;">载货</th>
+                                <th style="width: 180px;">当前执行任务</th>
+                                <th style="width: 80px;">电量</th>
+                            </tr>
+                        </thead>
+                        <tbody id="robotTableBody">
+                            <tr>
+                                <td colspan="9" class="empty-cell">正在通过 gRPC 读取机器人状态...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="card-footer">
+                    <p class="note">数据流向：RCS 仿真物理时钟 (10Hz) &rarr; HTTP/2 gRPC 服务端 (:5003) &rarr; WES gRPC 客户端 &rarr; 前端实时呈现。</p>
                 </div>
             </section>
         </main>

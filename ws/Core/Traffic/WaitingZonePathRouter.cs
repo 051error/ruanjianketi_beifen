@@ -19,14 +19,14 @@ namespace WarehouseGridSimulation.Core.Traffic
         private readonly HashSet<GridPoint> _outboundCorridorGrids = new HashSet<GridPoint>();
         private readonly HashSet<GridPoint> _exitGrids = new HashSet<GridPoint>();
         private readonly Dictionary<GridPoint, IReadOnlyList<GridPoint>> _pathsToPick = new Dictionary<GridPoint, IReadOnlyList<GridPoint>>();
-        private readonly List<GridPoint> _leftBlockGrids = new List<GridPoint>();
-        private readonly List<GridPoint> _rightBlockGrids = new List<GridPoint>();
+        private readonly List<WaitingZoneBlock> _blocks = new List<WaitingZoneBlock>();
 
         public GridPoint PickGrid => _pickGrid;
         public GridPoint EntryGrid => _entryGrid;
         public IReadOnlyCollection<GridPoint> WaitingGrids => _waitingGrids;
         public IReadOnlyCollection<GridPoint> OutboundCorridorGrids => _outboundCorridorGrids;
         public IReadOnlyCollection<GridPoint> ExitGrids => _exitGrids;
+        public IReadOnlyList<WaitingZoneBlock> Blocks => _blocks;
 
         public WaitingZonePathRouter(GridMap map)
         {
@@ -50,18 +50,38 @@ namespace WarehouseGridSimulation.Core.Traffic
             foreach (var st in waitingStations)
             {
                 _waitingGrids.Add(st.Position);
-                if (st.Position.X < _pickGrid.X)
+            }
+
+            // 1. 基于 4-邻接连续性泛洪切分所有独立的等待区块 (Connected Components)
+            var unvisited = new HashSet<GridPoint>(_waitingGrids);
+            var neighborDirs = new[] { new GridPoint(1, 0), new GridPoint(-1, 0), new GridPoint(0, 1), new GridPoint(0, -1) };
+            int blockId = 1;
+
+            while (unvisited.Count > 0)
+            {
+                var seed = unvisited.First();
+                unvisited.Remove(seed);
+
+                var cluster = new List<GridPoint> { seed };
+                var queue = new Queue<GridPoint>();
+                queue.Enqueue(seed);
+
+                while (queue.Count > 0)
                 {
-                    _leftBlockGrids.Add(st.Position);
+                    var cur = queue.Dequeue();
+                    foreach (var d in neighborDirs)
+                    {
+                        var neighbor = new GridPoint(cur.X + d.X, cur.Y + d.Y);
+                        if (unvisited.Contains(neighbor))
+                        {
+                            unvisited.Remove(neighbor);
+                            cluster.Add(neighbor);
+                            queue.Enqueue(neighbor);
+                        }
+                    }
                 }
-                else if (st.Position.X > _pickGrid.X)
-                {
-                    _rightBlockGrids.Add(st.Position);
-                }
-                else
-                {
-                    _leftBlockGrids.Add(st.Position);
-                }
+
+                _blocks.Add(new WaitingZoneBlock(blockId++, cluster));
             }
 
             // 1. 确定等待区入口：若有明确命名为入口的站点则优先选用，否则自适应选取距离上货口最远端作为入口
@@ -163,72 +183,122 @@ namespace WarehouseGridSimulation.Core.Traffic
         {
             // 兼容性重载：寻找等待区中未被占用且远离上货口就远排队的最佳空闲等待格。
             // occupiedOrReservedGrids: 当前已被其他小车物理占有或预约锁定的栅格集合。
-            return FindBestWaitingGridForReturn(null, occupiedOrReservedGrids);
+            return FindBestWaitingGridForReturn(null, occupiedOrReservedGrids, null);
         }
 
         public GridPoint? FindBestWaitingGridForReturn(GridPoint? robotGrid, IEnumerable<GridPoint> occupiedOrReservedGrids)
         {
-            // 根据就近原则与等待区块负荷选择目标等待区块，并在区块内按远离上货口就远原则选择具体排队栅格。
+            // 兼容性重载：根据就近原则与等待区块负荷选择目标等待区块，并在区块内按远离上货口就远原则选择具体排队栅格。
             // robotGrid: 小车当前所在栅格（可选）；occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合。
+            return FindBestWaitingGridForReturn(robotGrid, occupiedOrReservedGrids, null);
+        }
+
+        public GridPoint? FindBestWaitingGridForReturn(
+            GridPoint? robotGrid,
+            IEnumerable<GridPoint> occupiedOrReservedGrids,
+            IEnumerable<GridPoint> pendingReturnTargets)
+        {
+            // 根据连续物理区块划分、1/3 返航目标极差动态削峰平抑及就近原则择优选择目标排队栅格。
+            // robotGrid: 小车当前所在栅格（可选）; occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合; pendingReturnTargets: 当前已分配给在途返航车的目标栅格集合。
             var occupiedSet = occupiedOrReservedGrids != null
                 ? new HashSet<GridPoint>(occupiedOrReservedGrids)
                 : new HashSet<GridPoint>();
 
-            var availableAll = _waitingGrids.Where(g => !occupiedSet.Contains(g)).ToList();
-            if (availableAll.Count == 0) return null;
+            var pendingSet = pendingReturnTargets != null
+                ? new HashSet<GridPoint>(pendingReturnTargets)
+                : new HashSet<GridPoint>();
 
-            // 若无左右分块（单侧等待区地图），直接在全体可用格中按远离上货口就远原则排序
-            if (_leftBlockGrids.Count == 0 || _rightBlockGrids.Count == 0)
+            if (_blocks.Count == 0) return null;
+
+            // 1. 统计各连续区块的空闲车位 (未被物理占用且未被设置为返航目标点) 与已设返航目标数
+            var blockStats = _blocks.Select(b =>
             {
-                return PickFarthestGridFromPick(availableAll, false);
+                var freeGrids = b.Grids.Where(g => !occupiedSet.Contains(g)).ToList();
+                int targetCount = b.Grids.Count(g => pendingSet.Contains(g));
+                return new
+                {
+                    Block = b,
+                    FreeGrids = freeGrids,
+                    FreeCount = freeGrids.Count,
+                    TargetCount = targetCount
+                };
+            }).ToList();
+
+            var blocksWithFree = blockStats.Where(bs => bs.FreeCount > 0).ToList();
+            if (blocksWithFree.Count == 0) return null;
+
+            // 若仅有一个区块有空位，直接选用该区块
+            if (blocksWithFree.Count == 1)
+            {
+                return PickFarthestGridFromPick(blocksWithFree[0].FreeGrids, blocksWithFree[0].Block);
             }
 
-            var leftAvailable = _leftBlockGrids.Where(g => !occupiedSet.Contains(g)).ToList();
-            var rightAvailable = _rightBlockGrids.Where(g => !occupiedSet.Contains(g)).ToList();
+            // 2. 检查是否所有区块均有空位
+            bool allBlocksHaveFree = blocksWithFree.Count == _blocks.Count;
+            WaitingZoneBlock selectedBlock = null;
 
-            // 若某一区块已无空闲格，退化选择另一区块
-            if (leftAvailable.Count == 0) return PickFarthestGridFromPick(rightAvailable, true);
-            if (rightAvailable.Count == 0) return PickFarthestGridFromPick(leftAvailable, false);
-
-            // 两个区块均有空闲位置，依据就近原则与负荷均衡择优选择区块
-            List<GridPoint> chosenBlock;
-            bool isRight;
-
-            if (robotGrid.HasValue)
+            if (allBlocksHaveFree)
             {
-                var rPos = robotGrid.Value;
-                if (rPos.X < _pickGrid.X)
+                // 检查不同区块间已被小车设置为返航目标点的数量极差
+                int maxTarget = blockStats.Max(bs => bs.TargetCount);
+                int minTarget = blockStats.Min(bs => bs.TargetCount);
+                int targetDiff = maxTarget - minTarget;
+
+                // 判断差额是否大于任意区块总栅格数的 1/3 (严格按照区块总栅格数 1/3 门限判定)
+                bool isImbalanced = false;
+                foreach (var bs in blockStats)
                 {
-                    chosenBlock = leftAvailable;
-                    isRight = false;
+                    if (targetDiff > (bs.Block.TotalCount / 3.0))
+                    {
+                        isImbalanced = true;
+                        break;
+                    }
                 }
-                else if (rPos.X > _pickGrid.X)
+
+                if (isImbalanced)
                 {
-                    chosenBlock = rightAvailable;
-                    isRight = true;
+                    // 触发负荷失衡削峰平谷：选择空闲等待栅格最多的区块
+                    var bestFreeStat = blocksWithFree
+                        .OrderByDescending(bs => bs.FreeCount)
+                        .ThenBy(bs => bs.TargetCount)
+                        .First();
+                    selectedBlock = bestFreeStat.Block;
+                }
+            }
+
+            // 3. 未触发失衡平抑（或部分区块满员但仍有多个区块可选）：遵循就近原则
+            if (selectedBlock == null)
+            {
+                if (robotGrid.HasValue)
+                {
+                    var rPos = robotGrid.Value;
+                    // 以小车当前位置到区块候选空闲网格的最小曼哈顿距离作为就近判据
+                    selectedBlock = blocksWithFree
+                        .OrderBy(bs => bs.FreeGrids.Min(g => g.ManhattanDistance(rPos)))
+                        .ThenByDescending(bs => bs.FreeCount)
+                        .First().Block;
                 }
                 else
                 {
-                    isRight = rightAvailable.Count > leftAvailable.Count;
-                    chosenBlock = isRight ? rightAvailable : leftAvailable;
+                    selectedBlock = blocksWithFree
+                        .OrderByDescending(bs => bs.FreeCount)
+                        .First().Block;
                 }
             }
-            else
-            {
-                isRight = rightAvailable.Count > leftAvailable.Count;
-                chosenBlock = isRight ? rightAvailable : leftAvailable;
-            }
 
-            return PickFarthestGridFromPick(chosenBlock, isRight);
+            var chosenStat = blocksWithFree.First(bs => bs.Block == selectedBlock);
+            return PickFarthestGridFromPick(chosenStat.FreeGrids, chosenStat.Block);
         }
 
-        private GridPoint? PickFarthestGridFromPick(List<GridPoint> candidates, bool isRightBlock)
+        private GridPoint? PickFarthestGridFromPick(List<GridPoint> candidates, WaitingZoneBlock block)
         {
             // 在候选网格中按就远原则（距上货口曼哈顿距离最大）选择队尾排队格。
-            // candidates: 候选网格列表; isRightBlock: 是否属于右侧区块。
+            // candidates: 候选网格列表; block: 所属的连续等待区块。
             if (candidates == null || candidates.Count == 0) return null;
 
-            if (isRightBlock)
+            bool isEastOfPick = block != null ? (block.AverageX > _pickGrid.X) : false;
+
+            if (isEastOfPick)
             {
                 return candidates
                     .OrderByDescending(g => g.ManhattanDistance(_pickGrid))
@@ -244,6 +314,29 @@ namespace WarehouseGridSimulation.Core.Traffic
                 .ThenByDescending(g => g.Y)
                 .Cast<GridPoint?>()
                 .FirstOrDefault();
+        }
+    }
+
+    /// <summary>
+    /// 物理连续的等待区块实体，由空间 4-邻接连续的等待栅格聚类构成。
+    /// </summary>
+    public sealed class WaitingZoneBlock
+    {
+        public int Id { get; }
+        public IReadOnlyList<GridPoint> Grids { get; }
+        public HashSet<GridPoint> GridSet { get; }
+        public int TotalCount => Grids.Count;
+        public float AverageX { get; }
+
+        public WaitingZoneBlock(int id, IEnumerable<GridPoint> grids)
+        {
+            // 初始化物理连续的等待区块实体。
+            // id: 区块唯一编号; grids: 该区块包含的所有连续栅格坐标序列。
+            Id = id;
+            var list = grids != null ? grids.ToList() : new List<GridPoint>();
+            Grids = list;
+            GridSet = new HashSet<GridPoint>(list);
+            AverageX = list.Count > 0 ? (float)list.Average(g => g.X) : 0f;
         }
     }
 }

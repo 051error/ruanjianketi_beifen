@@ -25,6 +25,8 @@ namespace WarehouseGridSimulation.Core.Traffic
         private readonly Dictionary<int, float> _waitTimes = new Dictionary<int, float>();
         // 机器人历史确认地标足迹 (用于三格移动闭塞延迟一格安全释放)
         private readonly Dictionary<int, List<GridPoint>> _confirmedFootprints = new Dictionary<int, List<GridPoint>>();
+        // 机器人位于卸货工位时刚性保留的身后出口门禁栅格
+        private readonly Dictionary<int, GridPoint> _dropStationDoorGrids = new Dictionary<int, GridPoint>();
 
         public float LongWaitThresholdSeconds { get; set; } = 3.0f;
 
@@ -46,6 +48,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             _reservedEdges.Clear();
             _waitTimes.Clear();
             _confirmedFootprints.Clear();
+            _dropStationDoorGrids.Clear();
         }
 
         public void RegisterRobotInitialGrid(int robotId, GridPoint grid)
@@ -57,7 +60,7 @@ namespace WarehouseGridSimulation.Core.Traffic
 
         public void ReleaseRobotReservations(int robotId, GridPoint preserveGrid)
         {
-            // 清理指定机器人在旧路径上持有的全部预约栅格与通行边，仅保留当前已占有的物理栅格。
+            // 清理指定机器人在旧路径上持有的全部预约栅格与通行边，仅保留当前已占有的物理栅格及卸货盲端门禁栅格。
             // robotId: 目标机器人编号; preserveGrid: 机器人当前已确认占有的物理栅格。
             var reservedKeysToRemove = new List<GridPoint>();
             foreach (var kvp in _reservedGrids)
@@ -85,10 +88,16 @@ namespace WarehouseGridSimulation.Core.Traffic
                 _reservedEdges.Remove(key);
             }
 
+            GridPoint? preservedDoorGrid = null;
+            if (_dropStationDoorGrids.TryGetValue(robotId, out var door) && preserveGrid != door)
+            {
+                preservedDoorGrid = door;
+            }
+
             var occupiedKeysToRemove = new List<GridPoint>();
             foreach (var kvp in _occupiedGrids)
             {
-                if (kvp.Value == robotId && kvp.Key != preserveGrid)
+                if (kvp.Value == robotId && kvp.Key != preserveGrid && (!preservedDoorGrid.HasValue || kvp.Key != preservedDoorGrid.Value))
                 {
                     occupiedKeysToRemove.Add(kvp.Key);
                 }
@@ -99,7 +108,15 @@ namespace WarehouseGridSimulation.Core.Traffic
             }
 
             _occupiedGrids[preserveGrid] = robotId;
-            _confirmedFootprints[robotId] = new List<GridPoint> { preserveGrid };
+            if (preservedDoorGrid.HasValue)
+            {
+                _occupiedGrids[preservedDoorGrid.Value] = robotId;
+                _confirmedFootprints[robotId] = new List<GridPoint> { preservedDoorGrid.Value, preserveGrid };
+            }
+            else
+            {
+                _confirmedFootprints[robotId] = new List<GridPoint> { preserveGrid };
+            }
         }
 
         public void UnregisterRobot(int robotId)
@@ -129,6 +146,7 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             _waitTimes.Remove(robotId);
             _confirmedFootprints.Remove(robotId);
+            _dropStationDoorGrids.Remove(robotId);
         }
 
         public void ReleaseAuthorizationsAfter(int robotId, IReadOnlyList<GridPoint> path, int authorizedIndex)
@@ -327,6 +345,12 @@ namespace WarehouseGridSimulation.Core.Traffic
             _occupiedGrids[targetGrid] = robotId;
             _reservedGrids.Remove(targetGrid);
 
+            // 若小车已确认位移离开原卸货工位，解除其专属门禁锁定
+            if (_dropStationDoorGrids.ContainsKey(robotId) && currentConfirmedGrid != lastConfirmedGrid)
+            {
+                _dropStationDoorGrids.Remove(robotId);
+            }
+
             if (!_confirmedFootprints.TryGetValue(robotId, out var footprints))
             {
                 footprints = new List<GridPoint>();
@@ -358,12 +382,18 @@ namespace WarehouseGridSimulation.Core.Traffic
         {
             // 当机器人完成原地自旋调向新航道且停稳时释放已脱离的身后上一网格物理占用与通道边锁。
             // robotId: 目标机器人全局唯一编号; currentGrid: 机器人当前所在的拐角栅格坐标。
+            GridPoint? preservedDoor = null;
+            if (_dropStationDoorGrids.TryGetValue(robotId, out var door) && currentGrid != door)
+            {
+                preservedDoor = door;
+            }
+
             if (_confirmedFootprints.TryGetValue(robotId, out var footprints))
             {
                 for (int i = 0; i < footprints.Count - 1; i++)
                 {
                     var pastGrid = footprints[i];
-                    if (pastGrid != currentGrid)
+                    if (pastGrid != currentGrid && (!preservedDoor.HasValue || pastGrid != preservedDoor.Value))
                     {
                         if (_occupiedGrids.TryGetValue(pastGrid, out int occupant) && occupant == robotId)
                         {
@@ -375,20 +405,32 @@ namespace WarehouseGridSimulation.Core.Traffic
                     }
                 }
 
-                _confirmedFootprints[robotId] = new List<GridPoint> { currentGrid };
+                _confirmedFootprints[robotId] = preservedDoor.HasValue
+                    ? new List<GridPoint> { preservedDoor.Value, currentGrid }
+                    : new List<GridPoint> { currentGrid };
             }
 
             _occupiedGrids[currentGrid] = robotId;
+            if (preservedDoor.HasValue)
+            {
+                _occupiedGrids[preservedDoor.Value] = robotId;
+            }
         }
 
         public void ReleasePreviousGridsOnQueueStopped(int robotId, GridPoint currentGrid)
         {
             // 当机器人在排队或通道中停稳对齐在当前栅格时，释放已完全脱离的身后历史网格物理占用与通道边锁。
             // robotId: 目标机器人全局唯一编号; currentGrid: 机器人当前停稳确认的物理栅格坐标。
+            GridPoint? preservedDoor = null;
+            if (_dropStationDoorGrids.TryGetValue(robotId, out var door) && currentGrid != door)
+            {
+                preservedDoor = door;
+            }
+
             var occupiedKeysToRemove = new List<GridPoint>();
             foreach (var kvp in _occupiedGrids)
             {
-                if (kvp.Value == robotId && kvp.Key != currentGrid)
+                if (kvp.Value == robotId && kvp.Key != currentGrid && (!preservedDoor.HasValue || kvp.Key != preservedDoor.Value))
                 {
                     occupiedKeysToRemove.Add(kvp.Key);
                 }
@@ -403,7 +445,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 for (int i = 0; i < footprints.Count; i++)
                 {
                     var pastGrid = footprints[i];
-                    if (pastGrid != currentGrid)
+                    if (pastGrid != currentGrid && (!preservedDoor.HasValue || pastGrid != preservedDoor.Value))
                     {
                         if (i < footprints.Count - 1)
                         {
@@ -413,10 +455,16 @@ namespace WarehouseGridSimulation.Core.Traffic
                         }
                     }
                 }
-                _confirmedFootprints[robotId] = new List<GridPoint> { currentGrid };
+                _confirmedFootprints[robotId] = preservedDoor.HasValue
+                    ? new List<GridPoint> { preservedDoor.Value, currentGrid }
+                    : new List<GridPoint> { currentGrid };
             }
 
             _occupiedGrids[currentGrid] = robotId;
+            if (preservedDoor.HasValue)
+            {
+                _occupiedGrids[preservedDoor.Value] = robotId;
+            }
         }
 
         public void ReleaseTrailOnDestinationReached(int robotId, GridPoint destinationGrid)
@@ -451,10 +499,50 @@ namespace WarehouseGridSimulation.Core.Traffic
             _occupiedGrids[destinationGrid] = robotId;
         }
 
-        public void OnDestinationReached(int robotId, GridPoint destinationGrid)
+        public void OnDestinationReached(int robotId, GridPoint destinationGrid, bool isDropStation = false)
         {
             // 根据延迟释放模式处理机器人到达最终目标点后的占用资源与边锁释放。
-            if (DelayReleaseMode == ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival)
+            // robotId: 到达终点的机器人编号; destinationGrid: 终点网格坐标; isDropStation: 是否为卸货工位 (为 true 时刚性保留身后门禁网格)。
+            if (isDropStation)
+            {
+                // 盲端卸货工位特权：刚性锁定身后出口门禁网格，直到小车确认离站，严禁提前释放给后车
+                GridPoint? doorGrid = null;
+                if (_confirmedFootprints.TryGetValue(robotId, out var footprints) && footprints.Count >= 2)
+                {
+                    doorGrid = footprints[^2];
+                    _dropStationDoorGrids[robotId] = doorGrid.Value;
+
+                    if (footprints.Count >= 3)
+                    {
+                        for (int i = 0; i < footprints.Count - 2; i++)
+                        {
+                            var earlyGrid = footprints[i];
+                            if (earlyGrid != destinationGrid && earlyGrid != doorGrid.Value)
+                            {
+                                if (_occupiedGrids.TryGetValue(earlyGrid, out int occupant) && occupant == robotId)
+                                {
+                                    _occupiedGrids.Remove(earlyGrid);
+                                }
+                            }
+                        }
+                    }
+                    _confirmedFootprints[robotId] = new List<GridPoint> { doorGrid.Value, destinationGrid };
+                }
+
+                var edgeKeysToRemove = new List<long>();
+                foreach (var kvp in _reservedEdges)
+                {
+                    if (kvp.Value == robotId) edgeKeysToRemove.Add(kvp.Key);
+                }
+                foreach (var key in edgeKeysToRemove) _reservedEdges.Remove(key);
+
+                _occupiedGrids[destinationGrid] = robotId;
+                if (doorGrid.HasValue)
+                {
+                    _occupiedGrids[doorGrid.Value] = robotId;
+                }
+            }
+            else if (DelayReleaseMode == ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival)
             {
                 ReleaseTrailOnDestinationReached(robotId, destinationGrid);
             }

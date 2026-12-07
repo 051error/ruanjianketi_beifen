@@ -686,15 +686,16 @@ namespace WarehouseGridSimulation.Core.Engine
                             controller.AdvanceConfirmedGrid(targetGrid);
                         }
 
-                        // 转向脱离提前释放：小车在拐角点完成转向且停稳后，车体已退出身后网格，提前释放身后的 G_{i-1} 及其边锁以提升通道吞吐率
-                        if (controller.ConsumeTurnCompleted())
+                        // 核心：若小车位于卸货工位 (DropStations)，严禁提前释放身后的门禁通道栅格，必须保留作为出门通道！
+                        bool isAtDropStation = Map?.DropStations != null && Map.DropStations.Any(s => s.Position == robot.ConfirmedGrid);
+
+                        // 转向脱离提前释放：小车在拐角点完成转向且停稳后，车体已退出身后网格，提前释放身后的 G_{i-1} 及其边锁以提升通道吞吐率 (卸货工位除外)
+                        if (!isAtDropStation && controller.ConsumeTurnCompleted())
                         {
                             ReservationManager.ReleasePreviousGridOnTurnCompleted(robot.Id, robot.ConfirmedGrid);
                         }
 
-                        // 排队停稳即刻释放：在等待区或到达即释放模式下，在途小车在当前确认网格完全停稳时，车体已完全收容在网格内，立即释放身后历史栅格与通道边锁
-                        // 核心：若小车位于卸货工位 (DropStations)，严禁提前释放身后的门禁通道栅格，必须保留作为出门通道！
-                        bool isAtDropStation = Map?.DropStations != null && Map.DropStations.Any(s => s.Position == robot.ConfirmedGrid);
+                        // 排队停稳即刻释放：在等待区或到达即释放模式下，在途小车在当前确认网格完全停稳时，车体已完全收容在网格内，立即释放身后历史栅格与通道边锁 (卸货工位除外)
                         if (!isAtDropStation &&
                             robot.MotionState == RobotMotionState.Stopped &&
                             robot.LinearVelocity <= robot.Config.SpeedTolerance &&
@@ -713,7 +714,7 @@ namespace WarehouseGridSimulation.Core.Engine
                         ReservationManager.DelayReleaseMode = isAtDropStation
                             ? ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination
                             : Config.DelayReleaseMode;
-                        ReservationManager.OnDestinationReached(robot.Id, robot.ConfirmedGrid);
+                        ReservationManager.OnDestinationReached(robot.Id, robot.ConfirmedGrid, isAtDropStation);
 
                         RobotDestinationReached?.Invoke(robot, robot.ConfirmedGrid);
                         TaskManager.HandleDestinationArrival(robot, controller, Log);

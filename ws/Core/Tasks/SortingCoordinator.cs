@@ -232,7 +232,7 @@ namespace WarehouseGridSimulation.Core.Tasks
 
                 if (robot.Controller.HasPath && !robot.Controller.IsPathCompleted) continue;
                 if (_pendingReturnRobots.Contains(robot.Id) || !CanRetryNavigation(robot.Id)) continue;
-                var target = router.FindBestWaitingGridForReturn(robot.ConfirmedGrid, occupied) ?? router.FindBestAvailableWaitingGrid(occupied);
+                var target = router.FindBestWaitingGridForReturn(robot.ConfirmedGrid, occupied, _pendingReturnTargets.Values) ?? router.FindBestAvailableWaitingGrid(occupied);
                 if (!target.HasValue)
                 {
                     RecordNoAvailableWaitingGrid(engine, robot.Id);

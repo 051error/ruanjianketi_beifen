@@ -7,4 +7,12 @@
     <AssemblyName>WarehouseGridSimulation.Wes</AssemblyName>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\Core\WarehouseGridSimulation.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
+  </ItemGroup>
+
 </Project>

@@ -203,6 +203,31 @@ namespace WarehouseGridSimulation.Core.Tasks
             }
         }
 
+        public int ClearCompleted()
+        {
+            // 清理已完成或已失败的历史任务。
+            lock (_sync)
+            {
+                var toRemove = _tasks.Values
+                    .Where(t => t.Status == SortingTaskStatus.Completed || t.Status == SortingTaskStatus.Failed)
+                    .Select(t => t.TaskId)
+                    .ToList();
+
+                foreach (var id in toRemove)
+                {
+                    if (_tasks.TryGetValue(id, out var t))
+                    {
+                        if (!string.IsNullOrWhiteSpace(t.ExternalTaskId))
+                        {
+                            _tasksByExternalId.Remove(t.ExternalTaskId);
+                        }
+                        _tasks.Remove(id);
+                    }
+                }
+                return toRemove.Count;
+            }
+        }
+
         public void TickStationDwell(float dt, SimulatedRobot robot, double now)
         {
             // 推进机器人在工位上的停稳与倒计时作业（上货/卸货滿2.0秒）。

@@ -1,5 +1,6 @@
 const apiBase = '/api/tasks';
 const stationsApi = '/api/stations';
+const protocolApi = '/api/protocol';
 let autoRefreshTimer = null;
 let currentStations = [];
 
@@ -10,12 +11,56 @@ document.addEventListener('DOMContentLoaded', () => {
     form.addEventListener('submit', handleCreateTask);
     autoRefreshToggle.addEventListener('change', handleAutoRefreshToggle);
 
-    // 初始加载地图站点与任务列表
+    // 初始加载当前通信协议、地图站点与任务列表
+    loadProtocolStatus();
     loadStations(false);
     loadTasks();
+    loadRobots();
     updateContinuousStatus();
     startAutoRefresh();
 });
+
+async function loadProtocolStatus() {
+    try {
+        const res = await fetch(protocolApi);
+        if (!res.ok) return;
+        const data = await res.json();
+        const sel = document.getElementById('selProtocol');
+        const badge = document.getElementById('protoBadge');
+        if (sel) sel.value = data.protocol;
+        if (badge) {
+            badge.textContent = `${data.protocolName}:${data.port}`;
+            if (data.protocol === 'Tcp') {
+                badge.style.backgroundColor = '#fef3c7';
+                badge.style.color = '#b45309';
+            } else if (data.protocol === 'Udp') {
+                badge.style.backgroundColor = '#f3e8ff';
+                badge.style.color = '#7e22ce';
+            } else {
+                badge.style.backgroundColor = '#e0f2fe';
+                badge.style.color = '#0369a1';
+            }
+        }
+    } catch { }
+}
+
+async function onProtocolChange(sel) {
+    const proto = sel.value;
+    try {
+        const res = await fetch(`${protocolApi}?type=${proto}`, { method: 'POST' });
+        if (res.ok) {
+            const data = await res.json();
+            showFeedback(`通信协议已切换为 ${data.protocolName} (端口: ${data.port})，后续下发与查询均走 ${data.protocolName}`, true);
+            await loadProtocolStatus();
+            await loadStations(false);
+            await loadTasks();
+        } else {
+            showFeedback('切换通信协议失败', false);
+        }
+    } catch (err) {
+        showFeedback(`切换通信协议异常: ${err.message}`, false);
+    }
+}
 
 async function loadStations(isManual) {
     const stationCountText = document.getElementById('stationCountText');
@@ -291,6 +336,7 @@ function startAutoRefresh() {
     stopAutoRefresh();
     autoRefreshTimer = setInterval(() => {
         loadTasks();
+        loadRobots();
         updateContinuousStatus();
     }, 1000);
 }
@@ -380,4 +426,72 @@ function updateConnStatus(isOnline, errMsg) {
         indicator.className = 'status-indicator';
         text.textContent = errMsg ? `连接异常: ${errMsg}` : '离线';
     }
+}
+
+async function loadRobots() {
+    const robotCountText = document.getElementById('robotCountText');
+    const tbody = document.getElementById('robotTableBody');
+    try {
+        const res = await fetch('/api/robots');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        if (data.success && data.robots) {
+            renderRobots(data.robots, data.activeMode);
+            if (robotCountText) {
+                robotCountText.textContent = `共 ${data.totalCount} 台机器人 (当前模式: ${data.activeMode || '未知'})`;
+            }
+        } else {
+            if (robotCountText) robotCountText.textContent = data.errorMessage || '读取失败';
+        }
+    } catch (err) {
+        if (robotCountText) robotCountText.textContent = `gRPC 通信异常: ${err.message}`;
+    }
+}
+
+function renderRobots(robots, mode) {
+    const tbody = document.getElementById('robotTableBody');
+    if (!robots || robots.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">当前暂无活动机器人</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = robots.map(r => {
+        const statusBadge = getRobotStatusBadge(r.statusText);
+        const taskText = r.currentExternalTaskId
+            ? `<span class="tip-tag" style="background:#eff6ff;color:#1d4ed8;font-weight:600;">${escapeHtml(r.currentExternalTaskId)}</span>`
+            : '<span style="color:#94a3b8;">-</span>';
+        const cargoText = r.hasCargo
+            ? '<span style="color:#16a34a;font-weight:bold;">📦 载货</span>'
+            : '<span style="color:#94a3b8;">空载</span>';
+        const batteryColor = r.battery > 50 ? '#16a34a' : (r.battery > 20 ? '#d97706' : '#dc2626');
+
+        return `
+            <tr>
+                <td><strong>#${r.id}</strong></td>
+                <td>${statusBadge}</td>
+                <td>(${r.gridX}, ${r.gridY})</td>
+                <td>(${r.worldX.toFixed(2)}, ${r.worldY.toFixed(2)})</td>
+                <td>${escapeHtml(r.targetText || '-')}</td>
+                <td>${r.linearSpeed.toFixed(2)}</td>
+                <td>${cargoText}</td>
+                <td>${taskText}</td>
+                <td><span style="color:${batteryColor};font-weight:600;">${r.battery.toFixed(0)}%</span></td>
+            </tr>
+        `;
+    }).join('');
+}
+
+function getRobotStatusBadge(statusText) {
+    const st = statusText || '空闲';
+    if (st.includes('装货') || st.includes('卸货')) {
+        return `<span class="badge-status" style="background:#fef3c7;color:#b45309;">${escapeHtml(st)}</span>`;
+    }
+    if (st.includes('前往') || st.includes('送货') || st.includes('行进')) {
+        return `<span class="badge-status badge-running">${escapeHtml(st)}</span>`;
+    }
+    if (st.includes('等待')) {
+        return `<span class="badge-status" style="background:#f1f5f9;color:#64748b;">${escapeHtml(st)}</span>`;
+    }
+    return `<span class="badge-status">${escapeHtml(st)}</span>`;
 }

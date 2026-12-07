@@ -41,6 +41,7 @@ namespace WarehouseGridSimulation.Core.App
         public event Action<RobotPathPlanningCompletedEvent> RobotPathPlanningCompleted;
         public event Action<ManualOverrideExitConfirmedEvent> ManualOverrideExitConfirmed;
         public event Action<RobotRecoveryPlanningCompletedEvent> RobotRecoveryPlanningCompleted;
+        public event Action TaskPoolUpdated;
 
         public SimulationApp()
         {
@@ -318,6 +319,8 @@ namespace WarehouseGridSimulation.Core.App
                 AssignedRobotId = sortingSnapshot.AssignedRobotId,
                 FailureReason = sortingSnapshot.FailureReason
             };
+
+            TaskPoolUpdated?.Invoke();
 
             return (true, taskInfo, null, false);
         }

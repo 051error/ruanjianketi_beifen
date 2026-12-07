@@ -4814,6 +4814,115 @@ namespace WarehouseGridSimulation.Tests
             Assert.AreEqual(new GridPoint(10, 5), r2.ConfirmedGrid, "2 号送货车必须在门外等待，严禁开入 (9, 5) 堵门");
             Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程绝不发生碰撞事故");
         }
+
+        // 场景 128：验证小车在卸货工位确认卸货并装载返航新路径时，刚性保留身后出口门禁网格占用，直到确认离站方才交接释放
+        [TestMethod]
+        public void Scenario128_DropStationDoorGridRetainedOnTaskCompletedUntilRobotExits()
+        {
+            var map = new GridMap(20, 20, 0.55f);
+            var dropStation = new Station(10, "卸货区-盲端", StationType.Drop, new GridPoint(8, 5));
+            map.AddStation(dropStation);
+
+            var engine = new SimulationEngine(map, new SimulationConfig { DelayReleaseMode = ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival });
+            var r1 = new SimulatedRobot(1, new GridPoint(9, 5), (float)Math.PI, 0.55f);
+            var r2 = new SimulatedRobot(2, new GridPoint(10, 5), (float)Math.PI, 0.55f);
+            engine.SetRobots(new[] { r1, r2 });
+            engine.Start();
+
+            // 1 号小车从 (9, 5) 驶入卸货工位 (8, 5) 并停稳
+            engine.LoadRobotPathWithCentering(1, new[] { new GridPoint(9, 5), new GridPoint(8, 5) }, 1);
+            // 2 号小车跟随前往 (8, 5)
+            engine.LoadRobotPathWithCentering(2, new[] { new GridPoint(10, 5), new GridPoint(9, 5), new GridPoint(8, 5) }, 0);
+
+            int steps = 0;
+            while ((!r1.Controller.IsPathCompleted || r1.MotionState != RobotMotionState.Stopped) && steps < 100)
+            {
+                engine.StepSingleTick();
+                steps++;
+            }
+
+            Assert.AreEqual(new GridPoint(8, 5), r1.ConfirmedGrid, "1 号车必须到达卸货工位 (8, 5)");
+            Assert.AreEqual(RobotMotionState.Stopped, r1.MotionState, "1 号车到达卸货位后必须完全停稳");
+
+            // 1 号车停稳在 (8, 5)，身后 (9, 5) 必须处于锁定状态
+            Assert.IsTrue(engine.ReservationManager.OccupiedGrids.TryGetValue(new GridPoint(9, 5), out int holder) && holder == 1,
+                "到站停稳后门禁网格 (9, 5) 必须被 1 号车占用");
+
+            // 模拟 1 号车卸货完成并装载返航路径：即使触发 ReleaseRobotReservations，门禁网格 (9, 5) 也绝不能被释放！
+            engine.ReservationManager.ReleaseRobotReservations(1, new GridPoint(8, 5));
+            Assert.IsTrue(engine.ReservationManager.OccupiedGrids.TryGetValue(new GridPoint(9, 5), out int doorHolder) && doorHolder == 1,
+                "确认卸货或装载返航路径时，身后门禁网格 (9, 5) 必须刚性保留占用，严禁提前清空！");
+
+            // 装载返航新路径 (8, 5) -> (9, 5) -> (9, 6)
+            engine.LoadRobotPathWithCentering(1, new[] { new GridPoint(8, 5), new GridPoint(9, 5), new GridPoint(9, 6) });
+
+            // 再次验证装载新路径后门禁格 (9, 5) 依然牢牢锁定
+            Assert.IsTrue(engine.ReservationManager.OccupiedGrids.TryGetValue(new GridPoint(9, 5), out int postLoadHolder) && postLoadHolder == 1,
+                "装载返航新路径后，门禁网格 (9, 5) 仍属于 1 号车出门通道，绝不被后车侵占！");
+
+            // 推进仿真使 1 号车启动驶离工位到达 (9, 5)
+            steps = 0;
+            while (r1.ConfirmedGrid != new GridPoint(9, 5) && steps < 100)
+            {
+                engine.StepSingleTick();
+                steps++;
+            }
+
+            Assert.AreEqual(new GridPoint(9, 5), r1.ConfirmedGrid, "1 号车必须顺利起步驶入出门门禁格 (9, 5)");
+            Assert.AreEqual(new GridPoint(10, 5), r2.ConfirmedGrid, "在此期间 2 号送货车依然被安全阻挡在门外 (10, 5)");
+            Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程 0 碰撞");
+        }
+
+        // 场景 129：验证等待区基于几何连续性的连通分量自动切分与 1/3 返航目标极差动态负荷平抑机制
+        [TestMethod]
+        public void Scenario129_WaitingZoneBlockAutoClusteringAndDynamicBalancing()
+        {
+            var map = new GridMap(30, 30, 0.55f);
+            map.AddStation(new Station(1, "上货区", StationType.Pick, new GridPoint(15, 25)));
+
+            // 1. 添加左侧连续区块 A (6 格) 与右侧连续区块 B (6 格)
+            var blockAGrids = new[] { new GridPoint(2, 25), new GridPoint(3, 25), new GridPoint(4, 25), new GridPoint(2, 26), new GridPoint(3, 26), new GridPoint(4, 26) };
+            var blockBGrids = new[] { new GridPoint(18, 25), new GridPoint(19, 25), new GridPoint(20, 25), new GridPoint(18, 26), new GridPoint(19, 26), new GridPoint(20, 26) };
+            int stId = 2;
+            foreach (var pt in blockAGrids) map.AddStation(new Station(stId++, $"等待位-A-{pt}", StationType.Waiting, pt));
+            foreach (var pt in blockBGrids) map.AddStation(new Station(stId++, $"等待位-B-{pt}", StationType.Waiting, pt));
+
+            var router = new WaitingZonePathRouter(map);
+
+            // 断言：基于 4-邻接连续性必须自动聚类出 2 个独立连续区块，而非按坐标硬切
+            Assert.AreEqual(2, router.Blocks.Count, "根据网格 4-邻接连续性必须准确识别出 2 个独立连通等待区块");
+            Assert.IsTrue(router.Blocks.All(b => b.TotalCount == 6), "左右两个连续区块的总车位数必须各为 6");
+
+            // 2. 验证多区块扩展性：新增第 3 个连续区块 C (3 格)
+            var blockCGrids = new[] { new GridPoint(10, 5), new GridPoint(11, 5), new GridPoint(12, 5) };
+            foreach (var pt in blockCGrids) map.AddStation(new Station(stId++, $"等待位-C-{pt}", StationType.Waiting, pt));
+            var router3 = new WaitingZonePathRouter(map);
+            Assert.AreEqual(3, router3.Blocks.Count, "必须能够自然自适应支持 3 个或更多连续等待区块切分");
+
+            // 3. 验证 1/3 动态阈值削峰平抑逻辑 (使用区块 A 和 B 进行测试)
+            // 区块总栅格数为 6，1/3 阈值为 2。
+            // 当 A 区块已被设置为目标点数为 3，B 区块为 0，差额为 3 > 2 (触发削峰平谷)
+            var occupied = new HashSet<GridPoint>();
+            var pendingTargets = new List<GridPoint> { new GridPoint(2, 25), new GridPoint(3, 25), new GridPoint(4, 25) };
+            foreach (var pt in pendingTargets) occupied.Add(pt);
+
+            // 小车当前物理位于最左侧 (1, 25)，按就近原则原本应该去 A，但因为差额已大于 1/3，强制分流到空闲最多的 B 区块
+            var robotAtWest = new GridPoint(1, 25);
+            var chosenTargetImbalanced = router.FindBestWaitingGridForReturn(robotAtWest, occupied, pendingTargets);
+            Assert.IsTrue(chosenTargetImbalanced.HasValue, "必须成功分配等待车位");
+            Assert.IsTrue(blockBGrids.Contains(chosenTargetImbalanced.Value),
+                $"当两区块返航目标差额 (3) > 总容量 1/3 (2) 时，小车即便靠左近，也必须强制分流至空闲最多的右区块 B，实际分配到: {chosenTargetImbalanced.Value}");
+
+            // 4. 验证差额 <= 1/3 时遵循就近原则
+            // 将 A 区块的已设目标数减少至 1，差额 1 <= 2，未超 1/3
+            var pendingTargetsBalanced = new List<GridPoint> { new GridPoint(2, 25) };
+            var occupiedBalanced = new HashSet<GridPoint>(pendingTargetsBalanced);
+
+            var chosenTargetBalanced = router.FindBestWaitingGridForReturn(robotAtWest, occupiedBalanced, pendingTargetsBalanced);
+            Assert.IsTrue(chosenTargetBalanced.HasValue);
+            Assert.IsTrue(blockAGrids.Contains(chosenTargetBalanced.Value),
+                $"当两区块返航目标差额未超过总容量 1/3 时，小车在左侧必须严格遵循就近原则分配到左区块 A，实际分配到: {chosenTargetBalanced.Value}");
+        }
     }
 }
 

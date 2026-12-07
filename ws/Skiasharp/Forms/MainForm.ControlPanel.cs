@@ -1300,7 +1300,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             _gridSortingTasks.DefaultCellStyle.SelectionBackColor = Color.FromArgb(205, 230, 255);
             _gridSortingTasks.DefaultCellStyle.SelectionForeColor = Color.FromArgb(20, 35, 60);
 
-            var colTaskId = new DataGridViewTextBoxColumn { HeaderText = "ID", Width = 38, SortMode = DataGridViewColumnSortMode.NotSortable };
+            var colTaskId = new DataGridViewTextBoxColumn { HeaderText = "任务ID", Width = 90, SortMode = DataGridViewColumnSortMode.NotSortable };
             colTaskId.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             var colTaskRobot = new DataGridViewTextBoxColumn { HeaderText = "车号", Width = 42, SortMode = DataGridViewColumnSortMode.NotSortable };
             colTaskRobot.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
@@ -1310,16 +1310,29 @@ namespace WarehouseGridSimulation.Skia.Forms
             colTaskPick.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
             var colTaskDrop = new DataGridViewTextBoxColumn { HeaderText = "卸货", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
             colTaskDrop.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            var colTaskStatus = new DataGridViewTextBoxColumn { HeaderText = "状态", Width = 55, SortMode = DataGridViewColumnSortMode.NotSortable };
+            var colTaskStatus = new DataGridViewTextBoxColumn { HeaderText = "状态", Width = 85, SortMode = DataGridViewColumnSortMode.NotSortable };
             colTaskStatus.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
 
             _gridSortingTasks.Columns.AddRange(colTaskId, colTaskRobot, colTaskCargo, colTaskPick, colTaskDrop, colTaskStatus);
 
-            _tabSortingTasks.Controls.Add(_gridSortingTasks);
+            // 必须先加 Top 工具栏，再加 Fill 表格控件，确保表格不会被工具栏遮挡
             _tabSortingTasks.Controls.Add(pnlTaskToolbar);
+            _tabSortingTasks.Controls.Add(_gridSortingTasks);
+            _gridSortingTasks.BringToFront();
 
             _tabSortingBottom.TabPages.Add(_tabSortingRobots);
             _tabSortingBottom.TabPages.Add(_tabSortingTasks);
+            _tabSortingBottom.SelectedIndexChanged += (s, e) =>
+            {
+                if (_tabSortingBottom.SelectedTab == _tabSortingTasks)
+                {
+                    UpdateSortingTaskList(true);
+                }
+                else
+                {
+                    UpdateRobotStatusList(true);
+                }
+            };
             _pnlSortingBottom.Controls.Add(_tabSortingBottom);
         }
 
@@ -1570,16 +1583,23 @@ namespace WarehouseGridSimulation.Skia.Forms
                     }
                 }
             }
-
-            UpdateSortingTaskList(force);
         }
+
+        private double _lastTaskBoardUpdateSeconds = -1.0;
 
         private void UpdateSortingTaskList(bool force = false)
         {
-            // 刷新分拣模式任务池看板列表数据。
-            // force: 是否忽略降频计数器强制刷新列表。
+            // 刷新分拣模式任务池看板列表数据 (每 1 秒定时刷新一次，支持 force 强制立即刷新)。
             if (_uiController == null || _uiController.CurrentMode != SimulationMode.Sorting) return;
-            if (_gridSortingTasks == null || !_gridSortingTasks.Visible) return;
+            if (_gridSortingTasks == null || _tabSortingBottom == null) return;
+            if (_tabSortingBottom.SelectedTab != _tabSortingTasks) return;
+
+            double nowSeconds = _stopwatch?.Elapsed.TotalSeconds ?? 0.0;
+            if (!force && _lastTaskBoardUpdateSeconds >= 0 && (nowSeconds - _lastTaskBoardUpdateSeconds) < 1.0)
+            {
+                return;
+            }
+            _lastTaskBoardUpdateSeconds = nowSeconds;
 
             var snapshots = _uiController.SortingTaskManager?.GetSnapshots();
             if (snapshots == null) return;
@@ -1590,9 +1610,10 @@ namespace WarehouseGridSimulation.Skia.Forms
                 _gridSortingTasks.Rows.Clear();
                 foreach (var s in snapshots)
                 {
+                    string displayId = !string.IsNullOrWhiteSpace(s.ExternalTaskId) ? s.ExternalTaskId : $"#{s.TaskId}";
                     _gridSortingTasks.Rows.Add(
-                        $"#{s.TaskId}",
-                        s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "-",
+                        displayId,
+                        s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "排队中",
                         FormatCargoTypeText(s.Cargo),
                         s.PickStationName ?? "-",
                         s.DropStationName ?? "-",
@@ -1606,8 +1627,9 @@ namespace WarehouseGridSimulation.Skia.Forms
                 {
                     var s = snapshots[i];
                     var row = _gridSortingTasks.Rows[i];
-                    row.Cells[0].Value = $"#{s.TaskId}";
-                    row.Cells[1].Value = s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "-";
+                    string displayId = !string.IsNullOrWhiteSpace(s.ExternalTaskId) ? s.ExternalTaskId : $"#{s.TaskId}";
+                    row.Cells[0].Value = displayId;
+                    row.Cells[1].Value = s.AssignedRobotId.HasValue ? $"#{s.AssignedRobotId.Value}" : "排队中";
                     row.Cells[2].Value = FormatCargoTypeText(s.Cargo);
                     row.Cells[3].Value = s.PickStationName ?? "-";
                     row.Cells[4].Value = s.DropStationName ?? "-";

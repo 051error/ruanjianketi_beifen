@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+option csharp_namespace = "WarehouseGridSimulation.Contracts.Grpc";
+
+package warehouse;
+
+// 机器人实时状态监控服务
+service RobotMonitoring {
+  // 一元调用：获取当前机群全量状态快照列表
+  rpc GetRobotStatusList (GetRobotStatusListRequest) returns (RobotStatusListResponse);
+}
+
+message GetRobotStatusListRequest {
+  string filter = 1;
+}
+
+message RobotStatusItem {
+  int32 id = 1;                         // 机器人编号
+  string status_text = 2;               // 状态说明 (如: 等待任务, 前往上货, 送货中, 装货中)
+  int32 grid_x = 3;                     // 栅格 X
+  int32 grid_y = 4;                     // 栅格 Y
+  float world_x = 5;                    // 物理世界 X (米)
+  float world_y = 6;                    // 物理世界 Y (米)
+  float heading = 7;                    // 航向角弧度
+  float battery = 8;                    // 电量百分比
+  bool has_cargo = 9;                   // 是否载货
+  int32 current_task_id = 10;           // 当前指派的内部任务编号
+  string current_external_task_id = 11; // 关联的外部 WES TaskId
+  string target_text = 12;              // 目标描述 (如: "卸货区-1(3,2)")
+  float linear_speed = 13;              // 当前线速度 (m/s)
+}
+
+message RobotStatusListResponse {
+  bool success = 1;                     // 是否成功
+  int64 timestamp_ms = 2;               // 时间戳
+  int32 total_count = 3;                // 机器人总数
+  repeated RobotStatusItem robots = 4;  // 机器人列表
+  string active_mode = 5;               // 当前 RCS 运行模式
+}

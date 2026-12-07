@@ -51,6 +51,11 @@ namespace WarehouseGridSimulation.Core.Tasks
         bool Cancel(int taskId);
 
         /// <summary>
+        /// 清理已完成或已失败的历史任务。
+        /// </summary>
+        int ClearCompleted();
+
+        /// <summary>
         /// 推进机器人在工位上的停稳与倒计时作业（上货/卸货滿2.0秒）。
         /// </summary>
         void TickStationDwell(float dt, SimulatedRobot robot, double now);
