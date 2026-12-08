@@ -36,8 +36,6 @@ namespace WarehouseGridSimulation.Skia.UI
         private GridMap _cachedRouterMap;
         private IMultiAgentPathPlanner _activePlanner;
         private bool _isEndlessMode;
-        private int _lastSampledMinute;
-        private int _lastCompletedCountAtMinute;
         private double _lastRetryTimestampSeconds;
         private double _lastRecoveryRetryTimestampSeconds;
         private readonly Dictionary<int, double> _nextRetryAllowedTime = new Dictionary<int, double>();
@@ -102,8 +100,6 @@ namespace WarehouseGridSimulation.Skia.UI
             IsNavigatingPaused = false;
             TotalGoalsReached = 0;
             TaskEfficiencyPerMinute = 0;
-            _lastSampledMinute = 0;
-            _lastCompletedCountAtMinute = 0;
             _lastRetryTimestampSeconds = 0;
             _lastRecoveryRetryTimestampSeconds = 0;
             _lastSortingSimulationTime = null;
@@ -268,7 +264,6 @@ namespace WarehouseGridSimulation.Skia.UI
             var map = _app.CurrentMap;
             if (map == null) return;
 
-            _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
             var router = GetWaitingRouter();
             var robots = _app.Robots;
 
@@ -382,8 +377,6 @@ namespace WarehouseGridSimulation.Skia.UI
             _activePlanner = selectedPlanner;
             IsMultiNavigating = true;
             IsNavigatingPaused = false;
-            _lastSampledMinute = 0;
-            _lastCompletedCountAtMinute = 0;
             TaskEfficiencyPerMinute = 0;
             _navStopwatch.Restart();
             _app.ResumeNavigation();
@@ -419,13 +412,10 @@ namespace WarehouseGridSimulation.Skia.UI
 
             _app.Engine.SortingCoordinator.SetNavigationPlanner(selectedPlanner);
             _app.Engine.SortingCoordinator.SetEnabled(true);
-            _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
 
             _app.SetDelayReleaseMode(ThreeGridDelayReleaseMode.ReleaseAllExceptDestinationOnArrival);
             IsMultiNavigating = true;
             IsNavigatingPaused = false;
-            _lastSampledMinute = 0;
-            _lastCompletedCountAtMinute = 0;
             TaskEfficiencyPerMinute = 0;
             _navStopwatch.Restart();
             _lastSortingSimulationTime = _app.Engine?.SimulationTime;
@@ -485,7 +475,11 @@ namespace WarehouseGridSimulation.Skia.UI
 
         public int GetCompletedTasksCount()
         {
-            // 统计当前多机目标中已完成的数量。
+            // 统计当前仿真模式下已完成的任务或目标总数。
+            if (Mode == SimulationMode.Sorting)
+            {
+                return _app.SortingTaskManager?.GetSnapshots().Count(t => t.Status == SortingTaskStatus.Completed) ?? 0;
+            }
             if (IsEndlessMode) return TotalGoalsReached;
             var robots = _app.Robots;
             var targets = MultiTargets;
@@ -500,7 +494,19 @@ namespace WarehouseGridSimulation.Skia.UI
         public void UpdateTickState()
         {
             // 根据当前快照刷新多机运行统计与完成状态。
-            if (!IsMultiNavigating || _app.Robots.Count == 0) return;
+            if (_app.Robots.Count == 0) return;
+
+            // 分拣模式下：若仿真引擎已启动运行，自动同步激活导航与秒表推进状态
+            if (Mode == SimulationMode.Sorting && !IsMultiNavigating && _app.Status.IsRunning)
+            {
+                IsMultiNavigating = true;
+                if (!_navStopwatch.IsRunning)
+                {
+                    _navStopwatch.Start();
+                }
+            }
+
+            if (!IsMultiNavigating) return;
             if (IsNavigatingPaused)
             {
                 PublishStatus("分拣调度已暂停 (按原规划路线保持就绪)", UiStatusTone.Warning);
@@ -510,7 +516,6 @@ namespace WarehouseGridSimulation.Skia.UI
             if (Mode == SimulationMode.Sorting && _app.Engine != null)
             {
                 _app.Engine.SortingCoordinator.SetEnabled(true);
-                _app.Engine.SortingCoordinator.EnsurePendingTasks(_app.Engine, Math.Max(5, _app.Robots.Count));
                 double now = _app.Engine.SimulationTime;
                 float dt = 0f;
                 if (_lastSortingSimulationTime.HasValue)
@@ -789,30 +794,6 @@ namespace WarehouseGridSimulation.Skia.UI
             return -1;
         }
 
-        private void EnsureSortingTasksAvailable()
-        {
-            // 在分拣模式运行期间自动为机群按需补充待处理任务。
-            var map = _app.CurrentMap;
-            if (map == null) return;
-            var picks = map.PickStations.ToList();
-            var drops = map.DropStations.ToList();
-            if (picks.Count == 0 || drops.Count == 0) return;
-
-            var snapshots = _app.SortingTaskManager.GetSnapshots();
-            int pendingCount = snapshots.Count(s => s.Status == SortingTaskStatus.Pending);
-            int targetPending = Math.Max(5, _app.Robots.Count);
-            double now = _app.Engine?.SimulationTime ?? 0.0;
-            while (pendingCount < targetPending)
-            {
-                var pick = picks[_random.Next(picks.Count)];
-                var drop = drops[_random.Next(drops.Count)];
-                var cargo = (CargoType)_random.Next(0, 5);
-                string code = $"SKU-{(char)('A' + _random.Next(0, 26))}-{_random.Next(100, 999)}";
-                _app.SortingTaskManager.Enqueue(pick, drop, cargo, code, 1, now);
-                pendingCount++;
-            }
-        }
-
         private void OnRobotDestinationReached(RobotDestinationReachedEvent reached)
         {
             // 在无尽模式或分拣模式下为到达终点的机器人规划下一段目标。
@@ -1081,13 +1062,18 @@ namespace WarehouseGridSimulation.Skia.UI
 
         private void UpdateTaskEfficiency()
         {
-            // 按整分钟周期更新多机任务效率统计。
-            int minute = (int)(_navStopwatch.Elapsed.TotalSeconds / 60.0);
-            if (minute <= _lastSampledMinute) return;
+            // 实时动态计算全周期平均每分钟完成任务数与分钟级调度作业效率。
             int completed = GetCompletedTasksCount();
-            TaskEfficiencyPerMinute = (double)(completed - _lastCompletedCountAtMinute) / (minute - _lastSampledMinute);
-            _lastSampledMinute = minute;
-            _lastCompletedCountAtMinute = completed;
+            double elapsed = Math.Max(_navStopwatch.Elapsed.TotalSeconds, _app.Engine?.SimulationTime ?? 0.0);
+
+            if (elapsed >= 3.0)
+            {
+                TaskEfficiencyPerMinute = (completed * 60.0) / elapsed;
+            }
+            else
+            {
+                TaskEfficiencyPerMinute = 0.0;
+            }
         }
 
         private void LogSortingDispatchDiagnostic(string message) { if (_lastSortingDispatchDiagnostic == message) return; _lastSortingDispatchDiagnostic = message; _app.Engine?.Log(message); } private void PublishStatus(string text, UiStatusTone tone)

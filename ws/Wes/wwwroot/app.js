@@ -3,6 +3,9 @@ const stationsApi = '/api/stations';
 const protocolApi = '/api/protocol';
 let autoRefreshTimer = null;
 let currentStations = [];
+let currentTasks = [];
+let clearedCompletedTaskIds = new Set();
+let activeMonitorTab = 'tasks';
 
 document.addEventListener('DOMContentLoaded', () => {
     const form = document.getElementById('createTaskForm');
@@ -99,28 +102,36 @@ function renderStationDropdowns(stations) {
     const pickStations = stations.filter(s => (s.type || '').toLowerCase() === 'pick');
     const dropStations = stations.filter(s => (s.type || '').toLowerCase() === 'drop');
 
-    // 下拉框填充
+    // 为每个站点计算规范映射编号 (例如单上货区直接显示 "上货区"，卸货区规范显示 "卸货区-1", "卸货区-2"...)
+    pickStations.forEach((s, idx) => {
+        s.displayName = pickStations.length === 1 ? '上货区' : `上货区-${idx + 1}`;
+    });
+    dropStations.forEach((s, idx) => {
+        s.displayName = `卸货区-${idx + 1}`;
+    });
+
     const allForSource = pickStations.length > 0 ? pickStations : stations;
     const allForDest = dropStations.length > 0 ? dropStations : stations;
 
+    // 下拉框直接显示规范映射编号 (如 "上货区", "卸货区-1")
     sourceSelect.innerHTML = '<option value="">-- 选择起点 --</option>' +
-        allForSource.map(s => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (ID:${s.id})</option>`).join('');
+        allForSource.map(s => `<option value="${escapeHtml(s.displayName)}">${escapeHtml(s.displayName)}</option>`).join('');
 
     destSelect.innerHTML = '<option value="">-- 选择终点 --</option>' +
-        allForDest.map(s => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.name)} (ID:${s.id})</option>`).join('');
+        allForDest.map(s => `<option value="${escapeHtml(s.displayName)}">${escapeHtml(s.displayName)}</option>`).join('');
 
-    // 快捷链接填充 (最多展示前 4 个)
+    // 快捷链接同步显示规范编号
     if (sourcePresets) {
         const topPicks = allForSource.slice(0, 4);
         sourcePresets.innerHTML = '快捷: ' + topPicks.map(s =>
-            `<a href="javascript:void(0)" onclick="setSource('${escapeHtml(s.name)}')">${escapeHtml(s.name)}</a>`
+            `<a href="javascript:void(0)" onclick="setSource('${escapeHtml(s.displayName)}')">${escapeHtml(s.displayName)}</a>`
         ).join(' ');
     }
 
     if (destPresets) {
-        const topDrops = allForDest.slice(0, 6);
+        const topDrops = allForDest.slice(0, 8);
         destPresets.innerHTML = '快捷: ' + topDrops.map(s =>
-            `<a href="javascript:void(0)" onclick="setDest('${escapeHtml(s.name)}')">${escapeHtml(s.name)}</a>`
+            `<a href="javascript:void(0)" onclick="setDest('${escapeHtml(s.displayName)}')">${escapeHtml(s.displayName)}</a>`
         ).join(' ');
     }
 
@@ -128,15 +139,35 @@ function renderStationDropdowns(stations) {
     const sourceInput = document.getElementById('sourceInput');
     const destInput = document.getElementById('destInput');
 
-    const sourceValid = stations.some(s => s.name === sourceInput.value || String(s.id) === sourceInput.value);
+    const sourceValid = stations.some(s => s.displayName === sourceInput.value || s.name === sourceInput.value || String(s.id) === sourceInput.value);
     if (!sourceValid && allForSource.length > 0) {
-        setSource(allForSource[0].name);
+        setSource(allForSource[0].displayName);
     }
 
-    const destValid = stations.some(s => s.name === destInput.value || String(s.id) === destInput.value);
+    const destValid = stations.some(s => s.displayName === destInput.value || s.name === destInput.value || String(s.id) === destInput.value);
     if (!destValid && allForDest.length > 0) {
-        setDest(allForDest[0].name);
+        setDest(allForDest[0].displayName);
     }
+}
+
+function findStationByInput(val) {
+    if (!val || !currentStations || currentStations.length === 0) return null;
+    const trimmed = String(val).trim().toLowerCase();
+    // 1. 优先匹配规范映射名 (如 "卸货区-1")
+    let st = currentStations.find(s => (s.displayName || '').toLowerCase() === trimmed);
+    if (st) return st;
+    // 2. 匹配地图原始名称 (如 "卸货区-127")
+    st = currentStations.find(s => (s.name || '').toLowerCase() === trimmed);
+    if (st) return st;
+    // 3. 匹配数字 ID
+    st = currentStations.find(s => String(s.id) === trimmed);
+    return st || null;
+}
+
+function resolveStationParam(val) {
+    const st = findStationByInput(val);
+    // 如果匹配到地图站点，向 RCS 提交其原始名称或 ID，确保 RCS 完全能识别
+    return st ? st.name : val;
 }
 
 function onSourceSelectChange(sel) {
@@ -147,16 +178,44 @@ function onDestSelectChange(sel) {
     if (sel.value) setDest(sel.value);
 }
 
-function setSource(val) {
-    document.getElementById('sourceInput').value = val;
+function onSourceInputManual(val) {
     const sel = document.getElementById('sourceSelect');
-    if (sel) sel.value = val;
+    if (sel) {
+        const st = findStationByInput(val);
+        sel.value = st ? st.displayName : '';
+    }
+}
+
+function onDestInputManual(val) {
+    const sel = document.getElementById('destSelect');
+    if (sel) {
+        const st = findStationByInput(val);
+        sel.value = st ? st.displayName : '';
+    }
+}
+
+function setSource(val) {
+    const st = findStationByInput(val);
+    const displayVal = st ? st.displayName : val;
+    document.getElementById('sourceInput').value = displayVal;
+    const sel = document.getElementById('sourceSelect');
+    if (sel) sel.value = displayVal;
 }
 
 function setDest(val) {
-    document.getElementById('destInput').value = val;
+    const st = findStationByInput(val);
+    const displayVal = st ? st.displayName : val;
+    document.getElementById('destInput').value = displayVal;
     const sel = document.getElementById('destSelect');
-    if (sel) sel.value = val;
+    if (sel) sel.value = displayVal;
+}
+
+function formatStationDisplay(stationText) {
+    const st = findStationByInput(stationText);
+    if (st) {
+        return escapeHtml(st.displayName || st.name);
+    }
+    return escapeHtml(stationText);
 }
 
 function generateRandomTask() {
@@ -208,8 +267,8 @@ async function handleCreateTask(e) {
 
     try {
         const payload = {
-            source: source,
-            destination: destination,
+            source: resolveStationParam(source),
+            destination: resolveStationParam(destination),
             taskId: customTaskId || null,
             taskType: 'Move'
         };
@@ -244,12 +303,52 @@ function showFeedback(msg, isSuccess) {
     if (isSuccess === false) feedback.classList.add('error');
 }
 
+function switchMonitorTab(tab) {
+    activeMonitorTab = tab;
+    const btnTasks = document.getElementById('tabBtnTasks');
+    const btnRobots = document.getElementById('tabBtnRobots');
+    const contentTasks = document.getElementById('tabContentTasks');
+    const contentRobots = document.getElementById('tabContentRobots');
+    const taskBarActions = document.getElementById('taskBarActions');
+    const robotBarActions = document.getElementById('robotBarActions');
+
+    if (tab === 'tasks') {
+        btnTasks.className = 'btn btn-sm btn-primary';
+        btnRobots.className = 'btn btn-sm btn-secondary';
+        contentTasks.style.display = 'block';
+        contentRobots.style.display = 'none';
+        taskBarActions.style.display = 'flex';
+        robotBarActions.style.display = 'none';
+        loadTasks();
+    } else {
+        btnRobots.className = 'btn btn-sm btn-primary';
+        btnTasks.className = 'btn btn-sm btn-secondary';
+        contentRobots.style.display = 'block';
+        contentTasks.style.display = 'none';
+        robotBarActions.style.display = 'flex';
+        taskBarActions.style.display = 'none';
+        loadRobots();
+    }
+}
+
+function clearCompletedTasks() {
+    const toClear = (currentTasks || []).filter(t => {
+        const s = (t.status || '').toLowerCase();
+        return (s === 'completed' || s === 'failed') && !clearedCompletedTaskIds.has(t.taskId);
+    });
+
+    if (toClear.length > 0) {
+        toClear.forEach(t => clearedCompletedTaskIds.add(t.taskId));
+    }
+    renderTasks(currentTasks);
+}
+
 async function loadTasks() {
     try {
         const res = await fetch(apiBase);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const tasks = await res.json();
-        renderTasks(tasks);
+        currentTasks = await res.json();
+        renderTasks(currentTasks);
         updateConnStatus(true);
     } catch (err) {
         console.warn('获取任务列表失败', err);
@@ -261,25 +360,42 @@ function renderTasks(tasks) {
     const tbody = document.getElementById('taskTableBody');
     const countText = document.getElementById('taskCountText');
 
-    if (!tasks || tasks.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">当前暂无搬运任务，请在上方创建任务</td></tr>';
-        countText.textContent = '共 0 条任务';
+    // 1. 统计数量依然基于全量任务进行计算，确保已完成条数不被清零
+    const totalCount = tasks ? tasks.length : 0;
+    const activeCount = (tasks || []).filter(t => {
+        const s = (t.status || '').toLowerCase();
+        return s === 'pending' || s === 'running';
+    }).length;
+    const completedCount = totalCount - activeCount;
+
+    if (countText) {
+        countText.textContent = `共 ${totalCount} 条任务 (未完成: ${activeCount} 条 | 已完成: ${completedCount} 条)`;
+    }
+
+    // 2. 表格中只呈现未被清理的任务行，缩减看板长度
+    const visibleTasks = (tasks || []).filter(t => !clearedCompletedTaskIds.has(t.taskId));
+
+    if (!visibleTasks || visibleTasks.length === 0) {
+        const emptyMsg = (totalCount > 0 && activeCount === 0)
+            ? '已完成任务已从看板清除，统计行已为您保留历史数据'
+            : '当前暂无搬运任务，请在上方创建任务';
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${emptyMsg}</td></tr>`;
         return;
     }
 
-    countText.textContent = `共 ${tasks.length} 条任务`;
-
-    tbody.innerHTML = tasks.map(t => {
+    tbody.innerHTML = visibleTasks.map(t => {
         const statusBadge = getStatusBadge(t.status);
         const errorText = t.errorMessage ? `<span class="cell-error">${escapeHtml(t.errorMessage)}</span>` : '<span style="color: #94a3b8;">-</span>';
         const formattedTime = formatDateTime(t.updatedAt);
+        const sourceHtml = formatStationDisplay(t.source);
+        const destHtml = formatStationDisplay(t.destination);
 
         return `
             <tr>
                 <td><strong>${escapeHtml(t.taskId)}</strong></td>
                 <td><span class="tip-tag">${escapeHtml(t.taskType || 'Move')}</span></td>
-                <td>${escapeHtml(t.source)}</td>
-                <td>${escapeHtml(t.destination)}</td>
+                <td>${sourceHtml}</td>
+                <td>${destHtml}</td>
                 <td>${statusBadge}</td>
                 <td>${errorText}</td>
                 <td>${formattedTime}</td>
@@ -430,6 +546,7 @@ function updateConnStatus(isOnline, errMsg) {
 
 async function loadRobots() {
     const robotCountText = document.getElementById('robotCountText');
+    const tabRobotBadge = document.getElementById('tabRobotBadge');
     const tbody = document.getElementById('robotTableBody');
     try {
         const res = await fetch('/api/robots');
@@ -438,6 +555,9 @@ async function loadRobots() {
 
         if (data.success && data.robots) {
             renderRobots(data.robots, data.activeMode);
+            if (tabRobotBadge) {
+                tabRobotBadge.textContent = `${data.totalCount}台`;
+            }
             if (robotCountText) {
                 robotCountText.textContent = `共 ${data.totalCount} 台机器人 (当前模式: ${data.activeMode || '未知'})`;
             }

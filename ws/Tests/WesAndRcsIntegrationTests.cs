@@ -10,6 +10,7 @@ using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Engine;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
+using WarehouseGridSimulation.Core.Planning;
 using WarehouseGridSimulation.Core.Robots;
 using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Skia.Http;
@@ -145,6 +146,36 @@ namespace WarehouseGridSimulation.Tests
             var resultSame = await service.CreateTaskAsync(reqSame);
             Assert.IsFalse(resultSame.Success);
             StringAssert.Contains(resultSame.ErrorMessage, "不能相同");
+        }
+
+        [TestMethod]
+        public void WesTaskService_ClearCompletedTasks_RemovesOnlyTerminalTasks()
+        {
+            var repo = new InMemoryWesTaskRepository();
+            var mockClient = new MockRcsTaskClient();
+            var service = new WesTaskService(repo, mockClient);
+
+            var t1 = new WesTask("TASK-PENDING", "上货区", "卸货区-1") { Status = WesTaskStatus.Pending };
+            var t2 = new WesTask("TASK-RUNNING", "上货区", "卸货区-2") { Status = WesTaskStatus.Running };
+            var t3 = new WesTask("TASK-COMPLETED", "上货区", "卸货区-3") { Status = WesTaskStatus.Completed };
+            var t4 = new WesTask("TASK-FAILED", "上货区", "卸货区-4") { Status = WesTaskStatus.Failed };
+
+            repo.TryAdd(t1);
+            repo.TryAdd(t2);
+            repo.TryAdd(t3);
+            repo.TryAdd(t4);
+
+            Assert.AreEqual(4, service.GetAllTasks().Count);
+
+            int cleared = service.ClearCompletedTasks();
+            Assert.AreEqual(2, cleared);
+
+            var remaining = service.GetAllTasks();
+            Assert.AreEqual(2, remaining.Count);
+            Assert.IsTrue(remaining.Any(t => t.TaskId == "TASK-PENDING"));
+            Assert.IsTrue(remaining.Any(t => t.TaskId == "TASK-RUNNING"));
+            Assert.IsFalse(remaining.Any(t => t.TaskId == "TASK-COMPLETED"));
+            Assert.IsFalse(remaining.Any(t => t.TaskId == "TASK-FAILED"));
         }
 
         [TestMethod]
@@ -349,6 +380,109 @@ namespace WarehouseGridSimulation.Tests
 
             service.Stop();
             Assert.IsFalse(service.IsRunning);
+        }
+
+        private sealed class LocalSingleRobotView : WarehouseGridSimulation.Skia.UI.Presentation.ISingleRobotView
+        {
+            public void ShowStatus(WarehouseGridSimulation.Skia.UI.Presentation.UiStatus status) { }
+            public void SetNavigationControlsEnabled(bool startNavigationEnabled, bool algorithmSelectionEnabled) { }
+        }
+
+        private sealed class LocalTestView : WarehouseGridSimulation.Skia.UI.Presentation.IMultiRobotView
+        {
+            public void ShowStatus(WarehouseGridSimulation.Skia.UI.Presentation.UiStatus status) { }
+        }
+
+        [TestMethod]
+        public void SimulationUiController_WhenReloadingMap_PreservesCurrentMode()
+        {
+            // 验证无论在单机、多机调度还是分拣模式下，更换地图后模式保持不变。
+            var app = new SimulationApp();
+            app.SetBackgroundWorkerEnabled(false);
+            var singleView = new LocalSingleRobotView();
+            var multiView = new LocalTestView();
+            var notifications = new LocalTestNotifications();
+            using var controller = new WarehouseGridSimulation.Skia.UI.SimulationUiController(app, singleView, multiView, notifications);
+
+            string customMapJson = @"{
+                ""Name"": ""CustomMiniMap"",
+                ""Width"": 15,
+                ""Height"": 15,
+                ""CellSizeMeters"": 0.55,
+                ""Obstacles"": [],
+                ""Stations"": [
+                    { ""Id"": 1, ""Name"": ""上货区"", ""Type"": ""Pick"", ""X"": 5, ""Y"": 13 },
+                    { ""Id"": 2, ""Name"": ""卸货区-1"", ""Type"": ""Drop"", ""X"": 2, ""Y"": 2 },
+                    { ""Id"": 3, ""Name"": ""等待位-1"", ""Type"": ""Waiting"", ""X"": 4, ""Y"": 13 },
+                    { ""Id"": 4, ""Name"": ""等待位-2"", ""Type"": ""Waiting"", ""X"": 3, ""Y"": 13 }
+                ],
+                ""InitialRobots"": [
+                    { ""Id"": 1, ""X"": 4, ""Y"": 13, ""Orientation"": ""Right"" }
+                ]
+            }";
+
+            // 1. 验证单机模式更换地图后依然保持单机模式
+            controller.SelectMode(SimulationMode.SingleRobot, 1);
+            Assert.AreEqual(SimulationMode.SingleRobot, controller.CurrentMode);
+            controller.LoadMapFromJson(customMapJson, 1);
+            Assert.AreEqual(SimulationMode.SingleRobot, controller.CurrentMode, "单机模式更换地图后必须依然保持单机模式");
+
+            // 2. 验证多机调度模式更换地图后依然保持多机模式
+            controller.SelectMode(SimulationMode.MultiRobot, 4);
+            Assert.AreEqual(SimulationMode.MultiRobot, controller.CurrentMode);
+            controller.LoadMapFromJson(customMapJson, 4);
+            Assert.AreEqual(SimulationMode.MultiRobot, controller.CurrentMode, "多机调度模式更换地图后必须依然保持多机模式");
+            Assert.AreEqual(4, app.Robots.Count, "多机模式更换地图后应重新生成指定数量的机群");
+
+            // 3. 验证分拣模式更换地图后依然保持分拣模式
+            controller.SelectMode(SimulationMode.Sorting, 2);
+            Assert.AreEqual(SimulationMode.Sorting, controller.CurrentMode);
+            controller.LoadMapFromJson(customMapJson, 2);
+            Assert.AreEqual(SimulationMode.Sorting, controller.CurrentMode, "分拣模式更换地图后必须依然保持分拣模式");
+            Assert.AreEqual(2, app.Robots.Count, "分拣模式更换地图后应在新地图等待区部署指定数量的小车");
+        }
+
+        private sealed class LocalTestNotifications : WarehouseGridSimulation.Skia.UI.Presentation.IUserNotificationSink
+        {
+            public void Show(WarehouseGridSimulation.Skia.UI.Presentation.UiNotification notification) { }
+        }
+
+        [TestMethod]
+        public void DiagnoseSortingTaskDispatchLoop()
+        {
+            var app = new SimulationApp();
+            app.SetBackgroundWorkerEnabled(false);
+            app.CurrentMode = SimulationMode.Sorting;
+            var view = new LocalTestView();
+            using var presenter = new WarehouseGridSimulation.Skia.UI.MultiRobotPresenter(app, view, new LocalTestNotifications()) { Mode = SimulationMode.Sorting };
+
+            presenter.GenerateRandomRobots(5);
+            presenter.HandleStartSortingNavigation(MultiAgentPlannerRegistry.Default, new MultiAgentPlanOptions());
+
+            var initialSnapshots = app.SortingTaskManager.GetSnapshots();
+            Console.WriteLine($"INITIAL_TASKS_COUNT: {initialSnapshots.Count}");
+            foreach (var t in initialSnapshots)
+            {
+                Console.WriteLine($"  Task #{t.TaskId}: {t.CargoCode}, Status={t.Status}");
+            }
+
+            app.HandleExternalCreateTask("上货区", "卸货区-1", "WES-SINGLE-001");
+
+            var afterWesSnapshots = app.SortingTaskManager.GetSnapshots();
+            Console.WriteLine($"AFTER_WES_TASKS_COUNT: {afterWesSnapshots.Count}");
+
+            for (int tick = 0; tick < 200; tick++)
+            {
+                app.Step();
+                presenter.UpdateTickState();
+            }
+
+            var finalSnapshots = app.SortingTaskManager.GetSnapshots();
+            Console.WriteLine($"FINAL_TASKS_COUNT: {finalSnapshots.Count}");
+            foreach (var t in finalSnapshots)
+            {
+                Console.WriteLine($"  Task #{t.TaskId}: {t.CargoCode}, Status={t.Status}, Robot={t.AssignedRobotId}");
+            }
         }
     }
 }

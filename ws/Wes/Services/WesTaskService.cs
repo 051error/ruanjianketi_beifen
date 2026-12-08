@@ -132,5 +132,10 @@ namespace WarehouseGridSimulation.Wes.Services
         {
             return _repository.GetAll();
         }
+
+        public int ClearCompletedTasks()
+        {
+            return _repository.ClearCompleted();
+        }
     }
 }

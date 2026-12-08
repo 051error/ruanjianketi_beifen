@@ -136,6 +136,18 @@ namespace WarehouseGridSimulation.Wes
                 return task != null ? Results.Ok(WesTaskDto.FromEntity(task)) : Results.NotFound(new { message = $"任务 '{taskId}' 不存在" });
             });
 
+            app.MapPost("/api/tasks/clear-completed", (IWesTaskService service) =>
+            {
+                int count = service.ClearCompletedTasks();
+                return Results.Ok(new { success = true, clearedCount = count });
+            });
+
+            app.MapDelete("/api/tasks/completed", (IWesTaskService service) =>
+            {
+                int count = service.ClearCompletedTasks();
+                return Results.Ok(new { success = true, clearedCount = count });
+            });
+
             app.MapPost("/api/tasks", async (CreateTaskRequest request, IWesTaskService service) =>
             {
                 var result = await service.CreateTaskAsync(request);

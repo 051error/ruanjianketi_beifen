@@ -49,9 +49,15 @@ namespace WarehouseGridSimulation.Skia.Forms
             if (confirmation != DialogResult.OK) return;
             try
             {
-                _uiController.LoadMapFromJson(File.ReadAllText(dialog.FileName));
-                if (_cmbMode.SelectedIndex != 0) _cmbMode.SelectedIndex = 0;
+                int robotCount = GetSelectedRobotCount();
+                _uiController.LoadMapFromJson(File.ReadAllText(dialog.FileName), robotCount);
                 UpdateModeControlsLayout();
+                UpdateManualControlButtons();
+                UpdateSortingManualControlButtons();
+                if (_uiController.CurrentMode == SimulationMode.Sorting)
+                {
+                    UpdateRobotStatusList(true);
+                }
                 CenterGridInView();
                 _skiaCanvas?.Invalidate();
             }

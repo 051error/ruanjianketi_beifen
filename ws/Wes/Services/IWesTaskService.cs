@@ -27,5 +27,6 @@ namespace WarehouseGridSimulation.Wes.Services
         Task<WesTaskOperationResult> CreateTaskAsync(CreateTaskRequest request, CancellationToken cancellationToken = default);
         WesTask GetTask(string taskId);
         IReadOnlyList<WesTask> GetAllTasks();
+        int ClearCompletedTasks();
     }
 }

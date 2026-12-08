@@ -43,5 +43,23 @@ namespace WarehouseGridSimulation.Wes.Services
         {
             _tasks.Clear();
         }
+
+        public int ClearCompleted()
+        {
+            var completedKeys = _tasks.Values
+                .Where(t => t.Status == WesTaskStatus.Completed || t.Status == WesTaskStatus.Failed)
+                .Select(t => t.TaskId)
+                .ToList();
+
+            int removed = 0;
+            foreach (var key in completedKeys)
+            {
+                if (_tasks.TryRemove(key, out _))
+                {
+                    removed++;
+                }
+            }
+            return removed;
+        }
     }
 }

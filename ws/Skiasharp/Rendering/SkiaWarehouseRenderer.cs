@@ -31,7 +31,47 @@ namespace WarehouseGridSimulation.Skia.Rendering
         private readonly SKPaint _badgeBackgroundPaint = new SKPaint { Color = new SKColor(35, 45, 55), Style = SKPaintStyle.Fill, IsAntialias = true };
         private readonly SKPaint _badgeCollisionPaint = new SKPaint { Color = new SKColor(220, 40, 40), Style = SKPaintStyle.Fill, IsAntialias = true };
         private readonly SKPaint _badgeTextPaint = new SKPaint { Color = SKColors.White, Typeface = YaHeiBoldTypeface, TextSize = 9.5f, IsAntialias = true, TextAlign = SKTextAlign.Center };
+        private readonly SKPaint _stationPickTextPaint = new SKPaint { Color = new SKColor(20, 110, 55), Typeface = YaHeiBoldTypeface, IsAntialias = true, TextAlign = SKTextAlign.Center };
+        private readonly SKPaint _stationDropTextPaint = new SKPaint { Color = new SKColor(180, 35, 25), Typeface = YaHeiBoldTypeface, IsAntialias = true, TextAlign = SKTextAlign.Center };
         private readonly SKPaint _selectionHaloPaint = new SKPaint { Color = new SKColor(0, 195, 255, 230), Style = SKPaintStyle.Stroke, StrokeWidth = 2.5f, IsAntialias = true };
+
+        // 类级别预分配复用画笔 (彻底消除渲染循环中每帧高频 new SKPaint 带来的 GC 与 P/Invoke 损耗)
+        private readonly SKPaint _stationPickBgPaint = new SKPaint { Color = new SKColor(46, 204, 113, 50), Style = SKPaintStyle.Fill, IsAntialias = true };
+        private readonly SKPaint _stationPickBorderPaint = new SKPaint { Color = new SKColor(39, 174, 96), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
+        private readonly SKPaint _stationDropBgPaint = new SKPaint { Color = new SKColor(231, 76, 60, 50), Style = SKPaintStyle.Fill, IsAntialias = true };
+        private readonly SKPaint _stationDropBorderPaint = new SKPaint { Color = new SKColor(192, 57, 43), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
+        private readonly SKPaint _stationWaitingBgPaint = new SKPaint { Color = new SKColor(243, 156, 18, 50), Style = SKPaintStyle.Fill, IsAntialias = true };
+        private readonly SKPaint _stationWaitingBorderPaint = new SKPaint { Color = new SKColor(230, 126, 34), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
+
+        private readonly SKPaint _shelfBgPaint = new SKPaint { Color = new SKColor(90, 105, 120), Style = SKPaintStyle.Fill, IsAntialias = true };
+        private readonly SKPaint _shelfBorderPaint = new SKPaint { Color = new SKColor(60, 75, 90), Style = SKPaintStyle.Stroke, StrokeWidth = 1f, IsAntialias = true };
+        private readonly SKPaint _occPaint = new SKPaint { Color = new SKColor(255, 175, 45, 40), Style = SKPaintStyle.Fill };
+
+        private readonly SKPaint _multiTargetFillPaint = new SKPaint { Color = new SKColor(160, 60, 220, 55), Style = SKPaintStyle.Fill };
+        private readonly SKPaint _multiTargetBorderPaint = new SKPaint { Color = new SKColor(140, 40, 200), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
+        private readonly SKPaint _multiTargetFlagPaint = new SKPaint { Color = new SKColor(140, 40, 200), Style = SKPaintStyle.Fill, IsAntialias = true };
+        private readonly SKPaint _multiTargetLinePaint = new SKPaint
+        {
+            Color = new SKColor(160, 90, 220, 80),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1f,
+            PathEffect = SKPathEffect.CreateDash(new[] { 3f, 3f }, 0),
+            IsAntialias = true
+        };
+
+        private readonly SKPaint _plannedPathPaint = new SKPaint
+        {
+            Color = UnifiedPathColor.WithAlpha(170),
+            Style = SKPaintStyle.Stroke,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+            IsAntialias = true
+        };
+        private readonly SKPath _plannedPathLine = new SKPath();
+
+        private GridMap _cachedMapForStationLabels;
+        private int _cachedStationsCount = -1;
+        private readonly Dictionary<int, string> _stationDisplayLabels = new Dictionary<int, string>();
         private readonly SKPath _arrowPath = new SKPath();
         private float _arrowBodyLength = -1f;
         private float _arrowBodyWidth = -1f;
@@ -94,7 +134,6 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
             // 5. 绘制仓储作业站点
             DrawStations(canvas, map, offsetX, offsetY, cellPixels);
-            DrawWaitingZoneArrows(canvas, map, offsetX, offsetY, cellPixels);
 
             if (mode == SimulationMode.SingleRobot)
             {
@@ -177,23 +216,13 @@ namespace WarehouseGridSimulation.Skia.Rendering
         private void DrawReservations(SKCanvas canvas, SimulationSnapshot snapshot, float ox, float oy, float cellPixels)
         {
             // 绘制受控区域中已被物理占用的栅格高亮。
-            if (snapshot == null) return;
+            if (snapshot == null || snapshot.OccupiedGrids == null) return;
 
-            if (snapshot.OccupiedGrids != null)
+            foreach (var kvp in snapshot.OccupiedGrids)
             {
-                using (var occPaint = new SKPaint
-                {
-                    Color = new SKColor(255, 175, 45, 40),
-                    Style = SKPaintStyle.Fill
-                })
-                {
-                    foreach (var kvp in snapshot.OccupiedGrids)
-                    {
-                        float x = ox + kvp.Key.X * cellPixels;
-                        float y = oy + kvp.Key.Y * cellPixels;
-                        canvas.DrawRect(x, y, cellPixels, cellPixels, occPaint);
-                    }
-                }
+                float x = ox + kvp.Key.X * cellPixels;
+                float y = oy + kvp.Key.Y * cellPixels;
+                canvas.DrawRect(x, y, cellPixels, cellPixels, _occPaint);
             }
         }
 
@@ -202,122 +231,92 @@ namespace WarehouseGridSimulation.Skia.Rendering
             // 绘制地图中的立体货架障碍物实体。
             if (map.Obstacles.Count == 0) return;
 
-            using (var shelfBg = new SKPaint
+            foreach (var obs in map.Obstacles)
             {
-                Color = new SKColor(90, 105, 120),
-                Style = SKPaintStyle.Fill,
-                IsAntialias = true
-            })
-            using (var shelfBorder = new SKPaint
-            {
-                Color = new SKColor(60, 75, 90),
-                Style = SKPaintStyle.Stroke,
-                StrokeWidth = 1f,
-                IsAntialias = true
-            })
-            {
-                foreach (var obs in map.Obstacles)
-                {
-                    float x = ox + obs.X * cellPixels + 1.5f;
-                    float y = oy + obs.Y * cellPixels + 1.5f;
-                    float w = cellPixels - 3f;
-                    float h = cellPixels - 3f;
+                float x = ox + obs.X * cellPixels + 1.5f;
+                float y = oy + obs.Y * cellPixels + 1.5f;
+                float w = cellPixels - 3f;
+                float h = cellPixels - 3f;
 
-                    var rrect = new SKRoundRect(new SKRect(x, y, x + w, y + h), 3f);
-                    canvas.DrawRoundRect(rrect, shelfBg);
-                    canvas.DrawRoundRect(rrect, shelfBorder);
-                }
+                var rrect = new SKRoundRect(new SKRect(x, y, x + w, y + h), 3f);
+                canvas.DrawRoundRect(rrect, _shelfBgPaint);
+                canvas.DrawRoundRect(rrect, _shelfBorderPaint);
             }
         }
 
         private void DrawStations(SKCanvas canvas, GridMap map, float ox, float oy, float cellPixels)
         {
-            // 绘制上货、卸货与待命作业站点标记。
+            // 绘制上货、卸货与待命作业站点标记及同类型从1开始递增的编号文字。
+            // canvas: 渲染目标画布; map: 仓储网格地图; ox: 水平视口平移量; oy: 垂直视口平移量; cellPixels: 单网格像素跨度。
+            if (map == null) return;
+
+            bool showStationLabels = cellPixels >= 11f;
+            if (showStationLabels)
+            {
+                EnsureStationLabelsCache(map);
+            }
+
             foreach (var st in map.Stations)
             {
                 float x = ox + st.Position.X * cellPixels;
                 float y = oy + st.Position.Y * cellPixels;
 
-                SKColor bgColor = st.Type switch
+                var bgPaint = st.Type switch
                 {
-                    StationType.Pick => new SKColor(46, 204, 113, 50),
-                    StationType.Drop => new SKColor(231, 76, 60, 50),
-                    StationType.Waiting => new SKColor(243, 156, 18, 50),
-                    _ => new SKColor(243, 156, 18, 50)
+                    StationType.Pick => _stationPickBgPaint,
+                    StationType.Drop => _stationDropBgPaint,
+                    _ => _stationWaitingBgPaint
                 };
 
-                SKColor borderColor = st.Type switch
+                var borderPaint = st.Type switch
                 {
-                    StationType.Pick => new SKColor(39, 174, 96),
-                    StationType.Drop => new SKColor(192, 57, 43),
-                    StationType.Waiting => new SKColor(230, 126, 34),
-                    _ => new SKColor(230, 126, 34)
+                    StationType.Pick => _stationPickBorderPaint,
+                    StationType.Drop => _stationDropBorderPaint,
+                    _ => _stationWaitingBorderPaint
                 };
 
-                using (var bgPaint = new SKPaint { Color = bgColor, Style = SKPaintStyle.Fill, IsAntialias = true })
-                using (var borderPaint = new SKPaint { Color = borderColor, Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true })
+                var rect = new SKRoundRect(new SKRect(x + 2, y + 2, x + cellPixels - 2, y + cellPixels - 2), 3f);
+                canvas.DrawRoundRect(rect, bgPaint);
+                canvas.DrawRoundRect(rect, borderPaint);
+
+                // 仅在上货口与卸货口绘制同类型从1开始的编号标识 (等待区保持无字整洁)
+                if (showStationLabels && _stationDisplayLabels.TryGetValue(st.Id, out string label) && !string.IsNullOrEmpty(label))
                 {
-                    var rect = new SKRoundRect(new SKRect(x + 2, y + 2, x + cellPixels - 2, y + cellPixels - 2), 3f);
-                    canvas.DrawRoundRect(rect, bgPaint);
-                    canvas.DrawRoundRect(rect, borderPaint);
+                    var textPaint = st.Type == StationType.Pick ? _stationPickTextPaint : _stationDropTextPaint;
+                    float fontSize = Math.Clamp(cellPixels * (label.Length > 2 ? 0.32f : 0.38f), 6.5f, 13f);
+                    textPaint.TextSize = fontSize;
+
+                    float cx = x + cellPixels * 0.5f;
+                    var metrics = textPaint.FontMetrics;
+                    float cy = y + cellPixels * 0.5f - (metrics.Ascent + metrics.Descent) * 0.5f;
+                    canvas.DrawText(label, cx, cy, textPaint);
                 }
             }
         }
 
-        private void DrawWaitingZoneArrows(SKCanvas canvas, GridMap map, float ox, float oy, float cellPixels)
+        private void EnsureStationLabelsCache(GridMap map)
         {
-            // 在等待区网格中心绘制自适应单向流动引导箭头。
-            // canvas: 渲染目标画布; map: 仓储网格地图; ox: 视口水平平移量; oy: 视口垂直平移量; cellPixels: 单格像素跨度。
-            if (map.WaitingStations.Count() == 0 || map.PickStations.Count() == 0) return;
+            // 确保上货与卸货站点同类型自增编号标签缓存与当前地图同步。
+            // map: 仓储网格地图。
+            if (map == null) return;
+            if (ReferenceEquals(_cachedMapForStationLabels, map) && _cachedStationsCount == map.Stations.Count) return;
 
-            AdaptiveWaitingZoneTopologyPolicy policy;
-            try
+            _cachedMapForStationLabels = map;
+            _cachedStationsCount = map.Stations.Count;
+            _stationDisplayLabels.Clear();
+
+            // 1. 上货口按全局 Id 升序排序，依次分配上1, 上2, ...
+            int pickSeq = 1;
+            foreach (var st in map.PickStations.OrderBy(s => s.Id))
             {
-                policy = new AdaptiveWaitingZoneTopologyPolicy(map);
+                _stationDisplayLabels[st.Id] = $"上{pickSeq++}";
             }
-            catch
+
+            // 2. 卸货口按全局 Id 升序排序，依次分配卸1, 卸2, ...
+            int dropSeq = 1;
+            foreach (var st in map.DropStations.OrderBy(s => s.Id))
             {
-                return;
-            }
-
-            using var arrowPaint = new SKPaint
-            {
-                Color = new SKColor(230, 126, 34, 150),
-                Style = SKPaintStyle.Stroke,
-                StrokeWidth = Math.Max(1.5f, cellPixels * 0.08f),
-                StrokeCap = SKStrokeCap.Round,
-                IsAntialias = true
-            };
-
-            foreach (var st in map.WaitingStations)
-            {
-                var next = policy.GetNextFixedStepInWaitingZone(st.Position);
-                if (!next.HasValue) continue;
-
-                float startX = ox + (st.Position.X + 0.5f) * cellPixels;
-                float startY = oy + (st.Position.Y + 0.5f) * cellPixels;
-                float endX = ox + (next.Value.X + 0.5f) * cellPixels;
-                float endY = oy + (next.Value.Y + 0.5f) * cellPixels;
-
-                float dx = endX - startX;
-                float dy = endY - startY;
-                float len = (float)Math.Sqrt(dx * dx + dy * dy);
-                if (len < 1e-4f) continue;
-
-                float arrowLen = cellPixels * 0.35f;
-                float tipX = startX + (dx / len) * arrowLen;
-                float tipY = startY + (dy / len) * arrowLen;
-
-                canvas.DrawLine(startX, startY, tipX, tipY, arrowPaint);
-
-                // 绘制箭头两翼
-                float wingLen = cellPixels * 0.12f;
-                float angle = (float)Math.Atan2(dy, dx);
-                float wingAngle1 = angle + (float)(Math.PI * 0.75);
-                float wingAngle2 = angle - (float)(Math.PI * 0.75);
-
-                canvas.DrawLine(tipX, tipY, tipX + wingLen * (float)Math.Cos(wingAngle1), tipY + wingLen * (float)Math.Sin(wingAngle1), arrowPaint);
-                canvas.DrawLine(tipX, tipY, tipX + wingLen * (float)Math.Cos(wingAngle2), tipY + wingLen * (float)Math.Sin(wingAngle2), arrowPaint);
+                _stationDisplayLabels[st.Id] = $"卸{dropSeq++}";
             }
         }
 
@@ -369,23 +368,18 @@ namespace WarehouseGridSimulation.Skia.Rendering
             // 绘制多机调度模式下分配给各机器人的专属目标标记。
             if (multiTargets == null || multiTargets.Count == 0) return;
 
-            using (var fillPaint = new SKPaint { Color = new SKColor(160, 60, 220, 55), Style = SKPaintStyle.Fill })
-            using (var borderPaint = new SKPaint { Color = new SKColor(140, 40, 200), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true })
-            using (var flagPaint = new SKPaint { Color = new SKColor(140, 40, 200), Style = SKPaintStyle.Fill, IsAntialias = true })
+            int count = multiTargets.Count;
+            for (int i = 0; i < count; i++)
             {
-                int count = multiTargets.Count;
-                for (int i = 0; i < count; i++)
-                {
-                    var target = multiTargets[i];
-                    float cellX = ox + target.X * cellPixels;
-                    float cellY = oy + target.Y * cellPixels;
-                    canvas.DrawRect(cellX, cellY, cellPixels, cellPixels, fillPaint);
-                    canvas.DrawRect(cellX, cellY, cellPixels, cellPixels, borderPaint);
+                var target = multiTargets[i];
+                float cellX = ox + target.X * cellPixels;
+                float cellY = oy + target.Y * cellPixels;
+                canvas.DrawRect(cellX, cellY, cellPixels, cellPixels, _multiTargetFillPaint);
+                canvas.DrawRect(cellX, cellY, cellPixels, cellPixels, _multiTargetBorderPaint);
 
-                    float cx = cellX + cellPixels * 0.5f;
-                    float cy = cellY + cellPixels * 0.5f;
-                    canvas.DrawCircle(cx, cy, cellPixels * 0.22f, flagPaint);
-                }
+                float cx = cellX + cellPixels * 0.5f;
+                float cy = cellY + cellPixels * 0.5f;
+                canvas.DrawCircle(cx, cy, cellPixels * 0.22f, _multiTargetFlagPaint);
             }
         }
 
@@ -394,35 +388,27 @@ namespace WarehouseGridSimulation.Skia.Rendering
             // 在多机模式下绘制从机器人当前位置到其专属目标的指引连线。
             if (snapshot?.Robots == null || multiTargets == null) return;
 
-            using (var linePaint = new SKPaint
+            for (int i = 0; i < snapshot.Robots.Count && i < multiTargets.Count; i++)
             {
-                Color = new SKColor(160, 90, 220, 80),
-                Style = SKPaintStyle.Stroke,
-                StrokeWidth = 1f,
-                PathEffect = SKPathEffect.CreateDash(new[] { 3f, 3f }, 0),
-                IsAntialias = true
-            })
-            {
-                for (int i = 0; i < snapshot.Robots.Count && i < multiTargets.Count; i++)
-                {
-                    var r = snapshot.Robots[i];
-                    var t = multiTargets[i];
-                    var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                var r = snapshot.Robots[i];
+                var t = multiTargets[i];
+                var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
 
-                    float rx = ox + (position.X / map.CellSizeMeters) * cellPixels;
-                    float ry = oy + (position.Y / map.CellSizeMeters) * cellPixels;
-                    float tx = ox + (t.X + 0.5f) * cellPixels;
-                    float ty = oy + (t.Y + 0.5f) * cellPixels;
+                float rx = ox + (position.X / map.CellSizeMeters) * cellPixels;
+                float ry = oy + (position.Y / map.CellSizeMeters) * cellPixels;
+                float tx = ox + (t.X + 0.5f) * cellPixels;
+                float ty = oy + (t.Y + 0.5f) * cellPixels;
 
-                    canvas.DrawLine(rx, ry, tx, ty, linePaint);
-                }
+                canvas.DrawLine(rx, ry, tx, ty, _multiTargetLinePaint);
             }
         }
 
         private void DrawPlannedPaths(SKCanvas canvas, SimulationSnapshot snapshot, GridMap map, float ox, float oy, float cellPixels, float interpolationAlpha)
         {
-            // 绘制机群各机器人的未来规划路径折线 (不绘制已走过的历史路段与向后倒拉线)。
+            // 绘制机群各机器人的未来规划路径折线 (复用预分配 SKPath 与 SKPaint，不绘制已走过的历史路段)。
             if (snapshot?.Robots == null) return;
+
+            _plannedPathPaint.StrokeWidth = Math.Max(2f, cellPixels * 0.08f);
 
             for (int i = 0; i < snapshot.Robots.Count; i++)
             {
@@ -434,34 +420,20 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
                 var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
 
-                using (var pathLine = new SKPath())
+                _plannedPathLine.Reset();
+                float startX = ox + (position.X / map.CellSizeMeters) * cellPixels;
+                float startY = oy + (position.Y / map.CellSizeMeters) * cellPixels;
+                _plannedPathLine.MoveTo(startX, startY);
+
+                for (int p = targetIdx; p < r.CurrentPath.Count; p++)
                 {
-                    float startX = ox + (position.X / map.CellSizeMeters) * cellPixels;
-                    float startY = oy + (position.Y / map.CellSizeMeters) * cellPixels;
-                    pathLine.MoveTo(startX, startY);
-
-                    for (int p = targetIdx; p < r.CurrentPath.Count; p++)
-                    {
-                        var pt = r.CurrentPath[p];
-                        float px = ox + (pt.X + 0.5f) * cellPixels;
-                        float py = oy + (pt.Y + 0.5f) * cellPixels;
-                        pathLine.LineTo(px, py);
-                    }
-
-                    using (var pathPaint = new SKPaint
-                    {
-                        Color = UnifiedPathColor.WithAlpha(170),
-                        Style = SKPaintStyle.Stroke,
-                        StrokeWidth = Math.Max(2f, cellPixels * 0.08f),
-                        PathEffect = SKPathEffect.CreateDash(new[] { 6f, 4f }, 0),
-                        StrokeCap = SKStrokeCap.Round,
-                        StrokeJoin = SKStrokeJoin.Round,
-                        IsAntialias = true
-                    })
-                    {
-                        canvas.DrawPath(pathLine, pathPaint);
-                    }
+                    var pt = r.CurrentPath[p];
+                    float px = ox + (pt.X + 0.5f) * cellPixels;
+                    float py = oy + (pt.Y + 0.5f) * cellPixels;
+                    _plannedPathLine.LineTo(px, py);
                 }
+
+                canvas.DrawPath(_plannedPathLine, _plannedPathPaint);
             }
         }
 
@@ -556,7 +528,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
         public void Dispose()
         {
-            // 释放渲染器持有的 Skia 资源。
+            // 集中释放渲染器持有的所有预分配 Skia 原生画笔与路径资源。
             _floorPaint.Dispose();
             _gridPaint.Dispose();
             _borderPaint.Dispose();
@@ -568,7 +540,28 @@ namespace WarehouseGridSimulation.Skia.Rendering
             _badgeBackgroundPaint.Dispose();
             _badgeCollisionPaint.Dispose();
             _badgeTextPaint.Dispose();
+            _stationPickTextPaint.Dispose();
+            _stationDropTextPaint.Dispose();
             _selectionHaloPaint.Dispose();
+
+            _stationPickBgPaint.Dispose();
+            _stationPickBorderPaint.Dispose();
+            _stationDropBgPaint.Dispose();
+            _stationDropBorderPaint.Dispose();
+            _stationWaitingBgPaint.Dispose();
+            _stationWaitingBorderPaint.Dispose();
+
+            _shelfBgPaint.Dispose();
+            _shelfBorderPaint.Dispose();
+            _occPaint.Dispose();
+
+            _multiTargetFillPaint.Dispose();
+            _multiTargetBorderPaint.Dispose();
+            _multiTargetFlagPaint.Dispose();
+            _multiTargetLinePaint.Dispose();
+
+            _plannedPathPaint.Dispose();
+            _plannedPathLine.Dispose();
             _arrowPath.Dispose();
         }
 

@@ -117,7 +117,6 @@ namespace WarehouseGridSimulation.Skia.Forms
         private Button _btnGenerateTask;
         private Button _btnClearCompletedTasks;
         private bool _isUpdatingGridSelection;
-        private int _robotListUpdateTickCounter;
 
         private void InitializeControls()
         {
@@ -1491,14 +1490,20 @@ namespace WarehouseGridSimulation.Skia.Forms
             }
         }
 
+        private double _lastRobotListUpdateSeconds = -1.0;
+
         private void UpdateRobotStatusList(bool force = false)
         {
-            // 刷新分拣模式下半部分机器人状态列表。
+            // 刷新分拣模式下半部分机器人状态列表 (引入 0.25 秒平滑节流，彻底消灭 UI 消息循环高频卡顿)。
             if (_uiController == null || _uiController.CurrentMode != SimulationMode.Sorting) return;
             if (_gridRobotStatus == null || !_gridRobotStatus.Visible) return;
 
-            _robotListUpdateTickCounter++;
-            if (!force && _robotListUpdateTickCounter % 16 != 0) return;
+            double nowSeconds = _stopwatch?.Elapsed.TotalSeconds ?? 0.0;
+            if (!force && _lastRobotListUpdateSeconds >= 0 && (nowSeconds - _lastRobotListUpdateSeconds) < 0.25)
+            {
+                return;
+            }
+            _lastRobotListUpdateSeconds = nowSeconds;
 
             var robots = _app.Robots;
             var multiTargets = _uiController.MultiTargets;

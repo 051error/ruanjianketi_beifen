@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Planning;
@@ -34,8 +35,23 @@ namespace WarehouseGridSimulation.Skia.UI
         public double MultiNavigationElapsedSeconds => _multiRobotPresenter.NavElapsedTime;
         public bool IsMultiNavigating => _multiRobotPresenter.IsMultiNavigating;
         public bool IsNavigationPaused => _multiRobotPresenter.IsNavigatingPaused;
-        public int CompletedTaskCount => _multiRobotPresenter.GetCompletedTasksCount();
-        public double TaskEfficiencyPerMinute => _multiRobotPresenter.TaskEfficiencyPerMinute;
+        public int CompletedTaskCount => CurrentMode == SimulationMode.Sorting
+            ? (_app.SortingTaskManager?.GetSnapshots().Count(t => t.Status == SortingTaskStatus.Completed) ?? 0)
+            : _multiRobotPresenter.GetCompletedTasksCount();
+
+        public double TaskEfficiencyPerMinute
+        {
+            get
+            {
+                if (CurrentMode == SimulationMode.Sorting)
+                {
+                    int completed = CompletedTaskCount;
+                    double elapsed = Math.Max(_multiRobotPresenter.NavElapsedTime, _app.Engine?.SimulationTime ?? 0.0);
+                    return elapsed >= 3.0 ? (completed * 60.0) / elapsed : 0.0;
+                }
+                return _multiRobotPresenter.TaskEfficiencyPerMinute;
+            }
+        }
         public bool IsEngineRunning => _app.Status.IsRunning;
         public bool IsEnginePaused => _app.Status.IsPaused;
         public ISortingTaskManager SortingTaskManager => _app.SortingTaskManager;
@@ -131,20 +147,19 @@ namespace WarehouseGridSimulation.Skia.UI
         public void StartSingleNavigation() => _singleRobotPresenter.HandleStartNavigation();
         public void CancelSingleNavigation() => _singleRobotPresenter.HandleCancelNavigation();
 
-        public void LoadMapFromJson(string json)
+        public void LoadMapFromJson(string json, int defaultRobotCount = 5)
         {
-            // 加载新地图并清除旧仿真会话关联的界面状态。
-            // json：待加载地图的 JSON 文本。
+            // 加载新地图并清除旧仿真会话关联的界面状态，同时保持当前仿真模式不变。
+            // json: 待加载地图的 JSON 文本; defaultRobotCount: 多机或分拣模式下的默认机器人数。
+            var currentMode = CurrentMode;
             _app.LoadMapFromJson(json);
-            _app.SortingTaskManager.Reset();
+            _app.SortingTaskManager?.Reset();
             _isManualForwardActive = false;
             _isManualTurnLeftActive = false;
             _isManualTurnRightActive = false;
             ManualOverrideRobotId = null;
             _multiRobotPresenter.ClearTargets();
-            CurrentMode = SimulationMode.SingleRobot;
-            SelectedRobotId = _app.PrimaryRobotId;
-            _singleRobotPresenter.ResetTarget();
+            SelectMode(currentMode, defaultRobotCount);
         }
 
         public void EnterManualOverride()

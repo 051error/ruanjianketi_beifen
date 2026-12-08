@@ -14,5 +14,6 @@ namespace WarehouseGridSimulation.Wes.Services
         bool TryAdd(WesTask task);
         void Update(WesTask task);
         void Clear();
+        int ClearCompleted();
     }
 }
