@@ -134,11 +134,24 @@ namespace WarehouseGridSimulation.Core.App
                 work: () =>
                 {
                     onPlanningStarted?.Invoke();
+                    bool applyRackPenalty = (intent != NavigationIntent.ReturnToWaiting);
+                    int? preferredParityY = null;
+                    if (intent == NavigationIntent.MoveToDrop && robot.CurrentTaskId.HasValue && capturedEngine.SortingTaskManager != null)
+                    {
+                        var taskSnap = capturedEngine.SortingTaskManager.GetSnapshots().FirstOrDefault(t => t.TaskId == robot.CurrentTaskId.Value);
+                        if (taskSnap != null)
+                        {
+                            preferredParityY = Math.Abs(taskSnap.PickStationId % 2);
+                        }
+                    }
+
                     var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
                     {
                         TimeoutMilliseconds = 2000,
                         WhcaWindowK = 18,
                         EcbsSuboptimality = 1.30,
+                        ApplyRackProximityPenalty = applyRackPenalty,
+                        PreferredParityY = preferredParityY,
                         IsDynamicBlocked = point =>
                         {
                             if (point == target) return false;

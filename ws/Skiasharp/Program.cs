@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Windows.Forms;
 using WarehouseGridSimulation.Skia.Forms;
 
@@ -9,9 +10,23 @@ namespace WarehouseGridSimulation.Skia
     /// </summary>
     internal static class Program
     {
+        private const string AppMutexName = "Global\\WarehouseGridSimulation_SkiaSharp_SingleInstanceMutex";
+
         [STAThread]
         private static void Main()
         {
+            // 单实例互斥体保护：防止用户重复启动多个仿真窗口造成界面重叠堆积
+            using var mutex = new Mutex(true, AppMutexName, out bool createdNew);
+            if (!createdNew)
+            {
+                MessageBox.Show(
+                    "仓储多机器人 RCS 调度仿真系统已经在运行中，请勿重复启动多个窗口！",
+                    "提示 - 程序已在运行",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
             // 初始化 Windows 控件视觉样式并启动主仿真窗体
             // 启用 Windows 控件的视觉样式。
             Application.EnableVisualStyles();
@@ -29,7 +44,15 @@ namespace WarehouseGridSimulation.Skia
             {
                 System.Diagnostics.Debug.WriteLine($"[全局未处理异常] {e.ExceptionObject}");
             };
-            Application.Run(new MainForm());
+
+            try
+            {
+                Application.Run(new MainForm());
+            }
+            finally
+            {
+                Environment.Exit(0);
+            }
         }
     }
 }

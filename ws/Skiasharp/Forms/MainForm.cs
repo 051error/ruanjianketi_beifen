@@ -100,16 +100,42 @@ namespace WarehouseGridSimulation.Skia.Forms
             _ = _grpcServer?.StartAsync();
         }
 
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // 用户点击 X 瞬间停止渲染计时器并隐藏窗体，实现 0ms 秒关视觉体验
+            _renderTimer?.Stop();
+            Hide();
+            base.OnFormClosing(e);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            base.OnFormClosed(e);
+            // 确保应用程序进程连同后台网络服务与线程彻底干净退出，绝不残留无界面僵尸进程
+            Environment.Exit(0);
+        }
+
         protected override void Dispose(bool disposing)
         {
             // 释放窗口、渲染器、网络服务和仿真资源。
             if (disposing)
             {
-                _grpcServer?.Dispose();
-                _udpServer?.Dispose();
-                _tcpServer?.Dispose();
-                _httpServer?.Dispose();
+                _renderTimer?.Stop();
                 _renderTimer?.Dispose();
+
+                // 异步后台快速释放网络服务，绝不阻塞 UI 主线程消息循环
+                var grpc = _grpcServer;
+                var udp = _udpServer;
+                var tcp = _tcpServer;
+                var http = _httpServer;
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { grpc?.Dispose(); } catch { }
+                    try { udp?.Dispose(); } catch { }
+                    try { tcp?.Dispose(); } catch { }
+                    try { http?.Dispose(); } catch { }
+                });
+
                 _uiController?.Dispose();
                 _renderer?.Dispose();
                 _app?.Dispose();

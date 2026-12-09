@@ -10,6 +10,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         public int TaskId { get; }
         public int? AssignedRobotId { get; }
         public int Priority { get; }
+        public int PickStationId { get; }
         public string PickStationName { get; }
         public GridPoint PickPosition { get; }
         public int DropStationId { get; }
@@ -33,6 +34,7 @@ namespace WarehouseGridSimulation.Core.Tasks
             TaskId = task.TaskId;
             AssignedRobotId = task.AssignedRobotId;
             Priority = task.Priority;
+            PickStationId = task.PickStation.Id;
             PickStationName = task.PickStation.Name;
             PickPosition = task.PickStation.Position;
             DropStationId = task.DropStation.Id;

@@ -20,6 +20,8 @@ namespace WarehouseGridSimulation.Core.Engine
         private readonly ConcurrentQueue<string> _logQueue = new ConcurrentQueue<string>();
         private readonly AutoResetEvent _flushSignal = new AutoResetEvent(false);
         private readonly Thread _workerThread;
+        private long _enqueuedCount = 0;
+        private long _writtenCount = 0;
         private volatile bool _isRunning = true;
         private bool _isDisposed = false;
 
@@ -48,6 +50,7 @@ namespace WarehouseGridSimulation.Core.Engine
             if (string.IsNullOrWhiteSpace(simulationEntry) || !_isRunning) return;
 
             string wallClockPrefix = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+            Interlocked.Increment(ref _enqueuedCount);
             _logQueue.Enqueue($"[{wallClockPrefix}] {simulationEntry}");
             _flushSignal.Set();
         }
@@ -95,6 +98,10 @@ namespace WarehouseGridSimulation.Core.Engine
             {
                 // File logging must never affect simulation execution.
             }
+            finally
+            {
+                Interlocked.Add(ref _writtenCount, lines.Count);
+            }
         }
 
         private void RotateIfNeeded()
@@ -108,10 +115,23 @@ namespace WarehouseGridSimulation.Core.Engine
             File.Move(_logFilePath, archivePath);
         }
 
+        public void Flush()
+        {
+            // 立即唤醒工作线程并等待队列中现存日志全部刷入磁盘。
+            _flushSignal.Set();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (Interlocked.Read(ref _writtenCount) < Interlocked.Read(ref _enqueuedCount) && sw.ElapsedMilliseconds < 1500)
+            {
+                _flushSignal.Set();
+                Thread.Sleep(5);
+            }
+        }
+
         public void Dispose()
         {
             if (_isDisposed) return;
             _isDisposed = true;
+            Flush();
             _isRunning = false;
             _flushSignal.Set();
             try

@@ -74,6 +74,12 @@ namespace WarehouseGridSimulation.Core.Planning
         public int WhcaWindowK { get; set; } = 18;
         public double EcbsSuboptimality { get; set; } = 1.30;
         public Func<GridPoint, bool> IsDynamicBlocked { get; set; }
+        public bool ApplyRackProximityPenalty { get; set; } = true;
+
+        /// <summary>
+        /// 可选的目标车道行数奇偶偏好 (0: 偏好偶数行, 1: 偏好奇数行, null: 无偏好)。
+        /// </summary>
+        public int? PreferredParityY { get; set; } = null;
     }
 
     /// <summary>

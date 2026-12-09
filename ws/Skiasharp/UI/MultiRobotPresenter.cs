@@ -152,19 +152,16 @@ namespace WarehouseGridSimulation.Skia.UI
                         _cachedRouterMap = map;
                         if (_app.Engine != null)
                         {
-                            var pickGrid = _waitingRouter.PickGrid;
-                            var pickStation = map.PickStations.FirstOrDefault();
-                            if (pickStation != null)
+                            var pickStations = map.PickStations.ToList();
+                            var pickByGrid = pickStations.ToDictionary(s => s.Position);
+                            _app.Engine.StationAuthorizationGuard = (robotId, toGrid) =>
                             {
-                                _app.Engine.StationAuthorizationGuard = (robotId, toGrid) =>
+                                if (pickByGrid.TryGetValue(toGrid, out var pickStation))
                                 {
-                                    if (toGrid == pickGrid)
-                                    {
-                                        return _app.SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id) == robotId;
-                                    }
-                                    return true;
-                                };
-                            }
+                                    return _app.SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id) == robotId;
+                                }
+                                return true;
+                            };
                         }
                     }
                     catch
@@ -181,26 +178,50 @@ namespace WarehouseGridSimulation.Skia.UI
             // 在分拣模式下优先将机群部署在等待区栅格，超出数量时随机停泊在普通通行道路。
             // count: 拟部署的机器人数量；map: 当前仓储栅格地图。
             var router = GetWaitingRouter();
-            var pickPos = router?.PickGrid ?? (map.PickStations.FirstOrDefault()?.Position ?? new GridPoint(0, 0));
-            var waitingStations = map.WaitingStations
-                .OrderBy(s => s.Position.ManhattanDistance(pickPos))
-                .ToList();
-
             var occupiedGrids = new HashSet<GridPoint>();
             var spawns = new List<RobotSpawn>();
 
-            // 1. 优先部署在等待区栅格内部
-            int waitDeployCount = Math.Min(count, waitingStations.Count);
-            for (int i = 0; i < waitDeployCount; i++)
+            if (router != null && router.Blocks.Count > 0)
             {
-                var pt = waitingStations[i].Position;
-                occupiedGrids.Add(pt);
-                // 默认朝向正东流动
-                spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+                // 多等待区块平衡部署：按区块轮流分配，每个区块内按距离其绑定上货口的距离排序
+                var blockQueues = router.Blocks
+                    .Select(b => b.Grids.OrderBy(g => g.ManhattanDistance(b.PickGrid)).ToList())
+                    .ToList();
+
+                int maxBlockGrids = blockQueues.Max(q => q.Count);
+                for (int round = 0; round < maxBlockGrids && spawns.Count < count; round++)
+                {
+                    for (int b = 0; b < blockQueues.Count && spawns.Count < count; b++)
+                    {
+                        if (round < blockQueues[b].Count)
+                        {
+                            var pt = blockQueues[b][round];
+                            if (occupiedGrids.Add(pt))
+                            {
+                                spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var pickPos = router?.PickGrid ?? (map.PickStations.FirstOrDefault()?.Position ?? new GridPoint(0, 0));
+                var waitingStations = map.WaitingStations
+                    .OrderBy(s => s.Position.ManhattanDistance(pickPos))
+                    .ToList();
+
+                int waitDeployCount = Math.Min(count, waitingStations.Count);
+                for (int i = 0; i < waitDeployCount; i++)
+                {
+                    var pt = waitingStations[i].Position;
+                    occupiedGrids.Add(pt);
+                    spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+                }
             }
 
             // 2. 若小车数量超出等待区总容量，其余小车随机停泊在地图中 (严格排除障碍物、上货区、卸货区与等待区)
-            if (count > waitDeployCount)
+            if (count > spawns.Count)
             {
                 var prohibitedGrids = new HashSet<GridPoint>(map.Stations.Select(s => s.Position));
                 foreach (var obs in map.Obstacles) prohibitedGrids.Add(obs);
@@ -242,7 +263,7 @@ namespace WarehouseGridSimulation.Skia.UI
             }
 
             GenerateSortingTargets();
-            PublishStatus($"分拣机群: {spawns.Count}台 | 等待区就绪: {waitDeployCount}台 (就绪待命)", UiStatusTone.Success);
+            PublishStatus($"分拣机群: {spawns.Count}台 | 等待区就绪: {spawns.Count(s => router?.IsInWaitingZone(s.Grid) == true)}台 (就绪待命)", UiStatusTone.Success);
         }
 
         public void GenerateTargets()

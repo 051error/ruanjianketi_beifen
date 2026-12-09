@@ -14,7 +14,7 @@ namespace WarehouseGridSimulation.Skia.Forms
     public sealed partial class MainForm
     {
         private bool _chkShowPathChecked = true;
-        private bool _chkShowTargetLinesChecked = true;
+        private bool _chkShowTargetLinesChecked = false;
 
         private void HandleLoadMap()
         {

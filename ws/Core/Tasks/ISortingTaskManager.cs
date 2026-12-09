@@ -38,8 +38,9 @@ namespace WarehouseGridSimulation.Core.Tasks
 
         /// <summary>
         /// 将优先级最高（同级按创建顺序）的待分配任务分给机器人；无可分配任务或机器人已有活动任务时返回 null。
+        /// 可选指定目标上货工位编号 preferredPickStationId 进行匹配。
         /// </summary>
-        SortingTaskSnapshot TryAssignNext(int robotId, double now);
+        SortingTaskSnapshot TryAssignNext(int robotId, double now, int? preferredPickStationId = null);
 
         void Advance(int taskId, SortingTaskStatus next, double now);
 

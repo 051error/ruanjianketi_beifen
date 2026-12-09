@@ -193,11 +193,36 @@ namespace WarehouseGridSimulation.Core.Engine
 
         public bool IsNavigationGridAllowed(int robotId, GridPoint toGrid)
         {
-            // Validates session-specific route restrictions before granting a grid authorization.
-            // robotId: Robot requesting authorization; toGrid: Candidate grid to enter.
+            // 校验小车是否允许获得指定网格的通行授权，并在所有上货工位执行工位锁物理强阻断。
             var constraint = GetNavigationConstraint(robotId);
             if (constraint != null && constraint.IsForbidden(toGrid)) return false;
-            return StationAuthorizationGuard == null || StationAuthorizationGuard(robotId, toGrid);
+
+            if (StationAuthorizationGuard != null)
+            {
+                return StationAuthorizationGuard(robotId, toGrid);
+            }
+
+            if (Map != null)
+            {
+                var pickStation = Map.PickStations?.FirstOrDefault(s => s.Position == toGrid);
+                if (pickStation != null)
+                {
+                    // 若全场仅部署 1 台单机且未启用分拣生命周期调度且工位未锁，允许单机直进；
+                    // 在多机环境、未部署小车审计测试或工位已被占用锁定时，严格要求持有对应工位锁
+                    bool isSingleRobotDirectTest = Robots.Count == 1 &&
+                                                   !SortingCoordinator.IsEnabled &&
+                                                   !SortingTaskManager.LockManager.IsStationLocked(pickStation.Id);
+                    if (!isSingleRobotDirectTest)
+                    {
+                        if (SortingTaskManager.LockManager.GetHoldingRobotId(pickStation.Id) != robotId)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            return true;
         }
 
         public void ResetDeadlockCheckTime()

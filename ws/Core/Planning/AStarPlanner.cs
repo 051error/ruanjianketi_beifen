@@ -28,6 +28,39 @@ namespace WarehouseGridSimulation.Core.Planning
             GridPoint goal,
             Func<GridPoint, bool> isDynamicBlocked = null)
         {
+            return PlanPath(map, start, goal, isDynamicBlocked, null, true);
+        }
+
+        public PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost)
+        {
+            return PlanPath(map, start, goal, isDynamicBlocked, customStepCost, true);
+        }
+
+        public PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost,
+            bool applyRackProximityPenalty)
+        {
+            return PlanPath(map, start, goal, isDynamicBlocked, customStepCost, applyRackProximityPenalty, null);
+        }
+
+        public PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost,
+            bool applyRackProximityPenalty,
+            int? preferredParityY)
+        {
             if (map == null) throw new ArgumentNullException(nameof(map));
 
             // 1. 起终点校验
@@ -92,6 +125,27 @@ namespace WarehouseGridSimulation.Core.Planning
                         continue;
 
                     float stepCost = ComputeStepCost(current, d);
+                    if (customStepCost != null)
+                    {
+                        stepCost += customStepCost(current.Pt, neighbor);
+                    }
+                    if (applyRackProximityPenalty && map != null)
+                    {
+                        stepCost += map.GetRackProximityCost(neighbor, goal);
+                    }
+                    if (map != null)
+                    {
+                        stepCost += map.GetPickCorridorPenalty(neighbor, start, goal);
+                    }
+
+                    // 来源上货口奇偶车道软偏好 (仅在长途巡航时生效，距离终点 <= 1 格豁免以保证顺畅进站卸货)
+                    if (preferredParityY.HasValue && neighbor != goal && neighbor.ManhattanDistance(goal) > 1)
+                    {
+                        if (Math.Abs(neighbor.Y % 2) != preferredParityY.Value)
+                        {
+                            stepCost += 0.50f;
+                        }
+                    }
                     float newG = currentG + stepCost;
 
                     if (!costSoFar.TryGetValue(nextState, out float bestG) || newG < bestG)

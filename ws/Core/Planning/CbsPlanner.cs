@@ -83,7 +83,9 @@ namespace WarehouseGridSimulation.Core.Planning
                     IsRootTargetExclusive,
                     SpaceTimeAStar.MaxTimeSteps,
                     suboptimality,
-                    isDynamicBlocked: opt.IsDynamicBlocked);
+                    isDynamicBlocked: opt.IsDynamicBlocked,
+                    applyRackProximityPenalty: opt.ApplyRackProximityPenalty,
+                    preferredParityY: opt.PreferredParityY);
 
                 if (p == null || p.Count == 0)
                 {
@@ -214,7 +216,9 @@ namespace WarehouseGridSimulation.Core.Planning
                         IsViolated,
                         SpaceTimeAStar.MaxTimeSteps,
                         suboptimality,
-                        isDynamicBlocked: opt.IsDynamicBlocked);
+                        isDynamicBlocked: opt.IsDynamicBlocked,
+                        applyRackProximityPenalty: opt.ApplyRackProximityPenalty,
+                        preferredParityY: opt.PreferredParityY);
 
                     if (newP != null && newP.Count > 0)
                     {

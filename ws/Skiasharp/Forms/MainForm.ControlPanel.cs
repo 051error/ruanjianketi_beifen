@@ -448,7 +448,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             _chkShowTargetLines = new CheckBox();
             _chkShowTargetLines.Text = "开启目标连线";
             _chkShowTargetLines.Font = new Font("Microsoft YaHei", 8.5f);
-            _chkShowTargetLines.Checked = true;
+            _chkShowTargetLines.Checked = false;
             _chkShowTargetLines.Location = new Point(8, mY);
             _chkShowTargetLines.Size = new Size(146, 22);
             _chkShowTargetLines.CheckedChanged += delegate
@@ -827,7 +827,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             _chkSortingShowTargetLines = new CheckBox();
             _chkSortingShowTargetLines.Text = "目标配对连线";
             _chkSortingShowTargetLines.Font = new Font("Microsoft YaHei", 8.5f);
-            _chkSortingShowTargetLines.Checked = true;
+            _chkSortingShowTargetLines.Checked = false;
             _chkSortingShowTargetLines.Location = new Point(6, y);
             _chkSortingShowTargetLines.Size = new Size(138, 22);
             _chkSortingShowTargetLines.CheckedChanged += delegate

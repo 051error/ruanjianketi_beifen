@@ -125,10 +125,10 @@ namespace WarehouseGridSimulation.Core.Tasks
             }
         }
 
-        public SortingTaskSnapshot TryAssignNext(int robotId, double now)
+        public SortingTaskSnapshot TryAssignNext(int robotId, double now, int? preferredPickStationId = null)
         {
-            // 为空闲机器人分配优先级最高的待处理任务。
-            // robotId: 机器人编号。
+            // 为空闲机器人分配优先级最高的待处理任务，指定上货工位时严格按该工位匹配。
+            // robotId: 机器人编号; now: 当前时间戳; preferredPickStationId: 可选的指定上货工位编号。
             lock (_sync)
             {
                 if (_tasks.Values.Any(t => t.AssignedRobotId == robotId && IsActive(t.Status)))
@@ -136,11 +136,25 @@ namespace WarehouseGridSimulation.Core.Tasks
                     return null;
                 }
 
-                var next = _tasks.Values
-                    .Where(t => t.Status == SortingTaskStatus.Pending)
-                    .OrderByDescending(t => t.Priority)
-                    .ThenBy(t => t.TaskId)
-                    .FirstOrDefault();
+                var pendingTasks = _tasks.Values.Where(t => t.Status == SortingTaskStatus.Pending);
+
+                SortingTask next;
+                if (preferredPickStationId.HasValue)
+                {
+                    next = pendingTasks
+                        .Where(t => t.PickStation != null && t.PickStation.Id == preferredPickStationId.Value)
+                        .OrderByDescending(t => t.Priority)
+                        .ThenBy(t => t.TaskId)
+                        .FirstOrDefault();
+                }
+                else
+                {
+                    next = pendingTasks
+                        .OrderByDescending(t => t.Priority)
+                        .ThenBy(t => t.TaskId)
+                        .FirstOrDefault();
+                }
+
                 if (next == null) return null;
 
                 next.AssignedRobotId = robotId;

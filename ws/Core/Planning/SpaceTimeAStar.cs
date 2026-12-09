@@ -39,10 +39,12 @@ namespace WarehouseGridSimulation.Core.Planning
             Func<int, GridPoint, GridPoint, double, double, bool> isIntervalConflict,
             int maxSteps = MaxTimeSteps,
             double suboptimality = 1.0,
-            Func<GridPoint, bool> isDynamicBlocked = null)
+            Func<GridPoint, bool> isDynamicBlocked = null,
+            bool applyRackProximityPenalty = true,
+            int? preferredParityY = null)
         {
             // 执行带保守连续时间区间检验与动态障碍过滤的时空 A* 搜索。
-            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托。
+            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托; applyRackProximityPenalty: 是否施加靠近货架通道的静态地形成本惩罚; preferredParityY: 可选的目标车道行数奇偶偏好。
             if (start == target)
             {
                 var p = new List<GridPoint> { start };
@@ -141,6 +143,27 @@ namespace WarehouseGridSimulation.Core.Planning
                         {
                             actionDuration += TurnPhysicalDuration;
                             stepCost += TurnPenaltyCost;
+                        }
+
+                        // 增加靠近货架障碍物通道的静态地形成本惩罚，引导小车常态走开阔外侧车道 (由任务意图决定是否启用)
+                        if (applyRackProximityPenalty && map != null)
+                        {
+                            stepCost += map.GetRackProximityCost(nextPt, target);
+                        }
+
+                        // 增加上货口出港通道保护惩罚，严禁无关小车借道穿行门口堵塞发车 (正当出港或进站小车自动豁免)
+                        if (map != null)
+                        {
+                            stepCost += map.GetPickCorridorPenalty(nextPt, start, target);
+                        }
+
+                        // 来源上货口奇偶车道软偏好 (仅在长途巡航时生效，距离终点 <= 1 格豁免以保证顺畅进站卸货)
+                        if (preferredParityY.HasValue && nextPt != target && nextPt.ManhattanDistance(target) > 1)
+                        {
+                            if (Math.Abs(nextPt.Y % 2) != preferredParityY.Value)
+                            {
+                                stepCost += 0.50;
+                            }
                         }
                     }
 

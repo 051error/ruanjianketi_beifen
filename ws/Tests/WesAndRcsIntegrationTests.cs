@@ -16,6 +16,10 @@ using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Skia.Http;
 using WarehouseGridSimulation.Wes.Models;
 using WarehouseGridSimulation.Wes.Services;
+using System.IO;
+using System.Linq;
+using WarehouseGridSimulation.Core.Traffic;
+using WarehouseGridSimulation.Wes.Services.Grpc;
 using TaskStatus = WarehouseGridSimulation.Core.Tasks.TaskStatus;
 
 namespace WarehouseGridSimulation.Tests
@@ -27,6 +31,303 @@ namespace WarehouseGridSimulation.Tests
         {
             PropertyNameCaseInsensitive = true
         };
+
+        [TestMethod]
+        public void WaitingZonePathRouter_MultiPickAndMultiWaitingBlockBinding_Verified()
+        {
+            // 1. 验证 WarehouseMap1: 2 个上货口，2 个等待区块
+            string map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap1.json");
+            if (!File.Exists(map1Path))
+            {
+                map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap1.json");
+            }
+            var json1 = File.ReadAllText(map1Path);
+            var (map1, _) = MapLoader.LoadFromJson(json1);
+
+            Assert.AreEqual(2, map1.PickStations.Count(), "WarehouseMap1 必须具有 2 个上货口");
+            var router1 = new WaitingZonePathRouter(map1);
+            Assert.AreEqual(2, router1.Blocks.Count, "WarehouseMap1 必须聚类出 2 个独立等待区块 (左侧与右侧)");
+
+            var leftBlock1 = router1.Blocks.First(b => b.AverageX < 15);
+            var rightBlock1 = router1.Blocks.First(b => b.AverageX >= 15);
+
+            // 验证区块绑定邻接上货口
+            Assert.AreEqual(205, leftBlock1.BoundPickStation.Id, "左侧等待区块必须绑定邻接的上货口-205 (12, 22)");
+            Assert.AreEqual(new GridPoint(12, 22), leftBlock1.PickGrid);
+            Assert.IsTrue(leftBlock1.IsAdjacentToPick, "左侧等待区块必须与上货口-205空间 4-邻接");
+
+            Assert.AreEqual(206, rightBlock1.BoundPickStation.Id, "右侧等待区块必须绑定邻接的上货口-206 (26, 22)");
+            Assert.AreEqual(new GridPoint(26, 22), rightBlock1.PickGrid);
+            Assert.IsTrue(rightBlock1.IsAdjacentToPick, "右侧等待区块必须与上货口-206空间 4-邻接");
+
+            // 验证一次性规划好的路径：左侧全部通向 (12, 22)，右侧全部通向 (26, 22)
+            foreach (var pt in leftBlock1.Grids)
+            {
+                var path = router1.GetPrecomputedPathToPick(pt);
+                Assert.IsNotNull(path);
+                Assert.IsTrue(path.Count >= 2);
+                Assert.AreEqual(new GridPoint(12, 22), path[^1], "左区块各等待格路径终点必须为上货口-205");
+                // 路径应该严格在左区块及上货口内
+                Assert.IsTrue(path.All(p => leftBlock1.GridSet.Contains(p) || p == new GridPoint(12, 22)), "左区块上货路径必须严格局限在左区块内部");
+            }
+
+            foreach (var pt in rightBlock1.Grids)
+            {
+                var path = router1.GetPrecomputedPathToPick(pt);
+                Assert.IsNotNull(path);
+                Assert.IsTrue(path.Count >= 2);
+                Assert.AreEqual(new GridPoint(26, 22), path[^1], "右区块各等待格路径终点必须为上货口-206");
+                // 路径应该严格在右区块及上货口内
+                Assert.IsTrue(path.All(p => rightBlock1.GridSet.Contains(p) || p == new GridPoint(26, 22)), "右区块上货路径必须严格局限在右区块内部");
+            }
+
+            // 2. 验证 WarehouseMap0: 1 个上货口，2 个等待区块
+            string map0Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap0.json");
+            if (!File.Exists(map0Path))
+            {
+                map0Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap0.json");
+            }
+            var json0 = File.ReadAllText(map0Path);
+            var (map0, _) = MapLoader.LoadFromJson(json0);
+
+            Assert.AreEqual(1, map0.PickStations.Count(), "WarehouseMap0 具有 1 个上货口");
+            var router0 = new WaitingZonePathRouter(map0);
+            Assert.AreEqual(2, router0.Blocks.Count, "WarehouseMap0 具有 2 个独立等待区块");
+            Assert.IsTrue(router0.Blocks.All(b => b.BoundPickStation.Id == 1), "WarehouseMap0 的两块等待区必须均绑定至唯一的上货口-1 (15, 25)");
+            foreach (var b in router0.Blocks)
+            {
+                foreach (var pt in b.Grids)
+                {
+                    var path = router0.GetPrecomputedPathToPick(pt);
+                    Assert.AreEqual(new GridPoint(15, 25), path[^1], "所有等待格路径终点必须为上货口-1");
+                }
+            }
+        }
+
+        [TestMethod]
+        public void SortingCoordinator_MultiPickStationDispatch_AssignsTasksToCorrectQueueHeads()
+        {
+            string map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap1.json");
+            if (!File.Exists(map1Path))
+            {
+                map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap1.json");
+            }
+            var json1 = File.ReadAllText(map1Path);
+            var (map1, _) = MapLoader.LoadFromJson(json1);
+
+            var engine = new SimulationEngine(map1);
+            var router = engine.WaitingRouter;
+            Assert.AreEqual(2, router.Blocks.Count);
+
+            var leftPick = map1.PickStations.First(s => s.Id == 205);
+            var rightPick = map1.PickStations.First(s => s.Id == 206);
+            var drop = map1.DropStations.First();
+
+            // 部署 2 台机器人，分别放在左等待区出站口与右等待区出站口
+            var leftExit = router.GetPrecomputedPathToPick(new GridPoint(11, 22))[^2];
+            var rightExit = router.GetPrecomputedPathToPick(new GridPoint(25, 22))[^2];
+
+            var r1 = new SimulatedRobot(1, leftExit, 0f, 0.55f) { SortingStage = SortingTaskStatus.MovingToPick };
+            var r2 = new SimulatedRobot(2, rightExit, 0f, 0.55f) { SortingStage = SortingTaskStatus.MovingToPick };
+            engine.SetRobots(new[] { r1, r2 });
+
+            // 为两个上货口各生成一个任务
+            engine.SortingTaskManager.Enqueue(leftPick, drop, CargoType.StandardBox, "TASK-LEFT", 1, 0.0);
+            engine.SortingTaskManager.Enqueue(rightPick, drop, CargoType.StandardBox, "TASK-RIGHT", 1, 0.0);
+
+            engine.SortingCoordinator.SetEnabled(true);
+            engine.SortingCoordinator.DispatchQueueHead(engine);
+
+            // 验证左车获取左任务与左锁，右车获取右任务与右锁
+            Assert.IsNotNull(r1.CurrentTaskId);
+            Assert.IsNotNull(r2.CurrentTaskId);
+            var task1 = engine.SortingTaskManager.GetSnapshots().First(t => t.TaskId == r1.CurrentTaskId.Value);
+            var task2 = engine.SortingTaskManager.GetSnapshots().First(t => t.TaskId == r2.CurrentTaskId.Value);
+
+            Assert.AreEqual(leftPick.Position, task1.PickPosition, "左队首小车必须派发左上货口任务");
+            Assert.AreEqual(rightPick.Position, task2.PickPosition, "右队首小车必须派发右上货口任务");
+
+            Assert.AreEqual(1, engine.SortingTaskManager.LockManager.GetHoldingRobotId(leftPick.Id), "左上货工位锁必须由 1 号车持有");
+            Assert.AreEqual(2, engine.SortingTaskManager.LockManager.GetHoldingRobotId(rightPick.Id), "右上货工位锁必须由 2 号车持有");
+        }
+
+        [TestMethod]
+        public void StationAuthorizationGuard_BlocksEntryWithoutLock_AllStations()
+        {
+            string map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap1.json");
+            if (!File.Exists(map1Path))
+            {
+                map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap1.json");
+            }
+            var json1 = File.ReadAllText(map1Path);
+            var (map1, _) = MapLoader.LoadFromJson(json1);
+
+            var engine = new SimulationEngine(map1);
+            var leftPick = map1.PickStations.First(s => s.Id == 205);
+            var rightPick = map1.PickStations.First(s => s.Id == 206);
+
+            // 未持有工位锁时，无论是 205 还是 206，均必须强行阻断进入
+            Assert.IsFalse(engine.IsNavigationGridAllowed(1, leftPick.Position), "未获锁时绝对禁止驶入 205 上货口");
+            Assert.IsFalse(engine.IsNavigationGridAllowed(1, rightPick.Position), "未获锁时绝对禁止驶入 206 上货口");
+
+            // 1 号车获得 205 工位锁后，允许驶入 205，但依然绝对禁止驶入 206
+            engine.SortingTaskManager.LockManager.TryAcquireLock(leftPick.Id, 1);
+            Assert.IsTrue(engine.IsNavigationGridAllowed(1, leftPick.Position), "持有 205 锁后必须允许驶入 205");
+            Assert.IsFalse(engine.IsNavigationGridAllowed(1, rightPick.Position), "仅持有 205 锁依然禁止驶入 206");
+
+            // 2 号车未获得 205 锁，依然禁止驶入 205
+            Assert.IsFalse(engine.IsNavigationGridAllowed(2, leftPick.Position), "未持有 205 锁的其他车辆禁止驶入 205");
+        }
+
+        [TestMethod]
+        public void SortingCoordinator_StrictStationIsolation_DoesNotCrossAssignWhenOneStationEmpty()
+        {
+            string map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap1.json");
+            if (!File.Exists(map1Path))
+            {
+                map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap1.json");
+            }
+            var json1 = File.ReadAllText(map1Path);
+            var (map1, _) = MapLoader.LoadFromJson(json1);
+
+            var engine = new SimulationEngine(map1);
+            var router = engine.WaitingRouter;
+
+            var leftPick = map1.PickStations.First(s => s.Id == 205);
+            var rightPick = map1.PickStations.First(s => s.Id == 206);
+            var drop = map1.DropStations.First();
+
+            var leftExit = router.GetPrecomputedPathToPick(new GridPoint(11, 22))[^2];
+            var rightExit = router.GetPrecomputedPathToPick(new GridPoint(25, 22))[^2];
+
+            var r1 = new SimulatedRobot(1, leftExit, 0f, 0.55f) { SortingStage = SortingTaskStatus.MovingToPick };
+            var r2 = new SimulatedRobot(2, rightExit, 0f, 0.55f) { SortingStage = SortingTaskStatus.MovingToPick };
+            engine.SetRobots(new[] { r1, r2 });
+
+            // 仅向 206 上货口下发任务，205 上货口无任务
+            engine.SortingTaskManager.Enqueue(rightPick, drop, CargoType.StandardBox, "TASK-RIGHT-ONLY", 1, 0.0);
+
+            engine.SortingCoordinator.SetEnabled(true);
+            engine.SortingCoordinator.DispatchQueueHead(engine);
+
+            // 验证：1 号车（处于 205 咽喉口）绝对不得领取 206 的任务，必须继续原地待命
+            Assert.IsNull(r1.CurrentTaskId, "205 无单时，205 队首小车绝对不得被派发 206 的任务");
+            Assert.IsNull(engine.SortingTaskManager.LockManager.GetHoldingRobotId(leftPick.Id), "205 工位锁不得被申请占用");
+
+            // 2 号车（处于 206 咽喉口）顺利领取 206 任务并获锁
+            Assert.IsNotNull(r2.CurrentTaskId, "206 队首小车必须顺利派发任务");
+            Assert.AreEqual(2, engine.SortingTaskManager.LockManager.GetHoldingRobotId(rightPick.Id));
+
+            // 模拟 2 号车驶入 206 号上货口停稳
+            var r2AtPick = new SimulatedRobot(2, rightPick.Position, 0f, 0.55f)
+            {
+                SortingStage = SortingTaskStatus.MovingToPick,
+                CurrentTaskId = r2.CurrentTaskId
+            };
+            engine.SetRobots(new[] { r1, r2AtPick });
+
+            // 推进到达与装货作业
+            engine.SortingCoordinator.Tick(0.1f, 1.0, engine.Robots);
+            var taskSnap = engine.SortingTaskManager.GetSnapshots().First(t => t.TaskId == r2AtPick.CurrentTaskId.Value);
+            Assert.AreEqual(SortingTaskStatus.Loading, taskSnap.Status, "2 号车到达 206 号口后必须顺利进入 Loading 装货中状态");
+        }
+
+        class MockGrpcRobotMonitorClient : IGrpcRobotMonitorClient
+        {
+            public List<WesRobotMonitoringDto> Robots { get; set; } = new List<WesRobotMonitoringDto>();
+            public Task<WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+            {
+                return Task.FromResult(new WesRobotListResponseDto
+                {
+                    Success = true,
+                    TotalCount = Robots.Count,
+                    Robots = Robots
+                });
+            }
+        }
+
+        [TestMethod]
+        public async Task ContinuousDispatchService_SelectPickStation_OneToOneBlock_DispatchesEvenlyWithoutStarvation()
+        {
+            string map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "maps", "WarehouseMap1.json");
+            if (!File.Exists(map1Path))
+            {
+                map1Path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "Skiasharp", "maps", "WarehouseMap1.json");
+            }
+            var json1 = File.ReadAllText(map1Path);
+            var (map1, _) = MapLoader.LoadFromJson(json1);
+
+            var allStations = map1.Stations.Select(s => new RcsStationDto
+            {
+                Id = s.Id,
+                Name = s.Name,
+                Type = s.Type.ToString(),
+                X = s.Position.X,
+                Y = s.Position.Y
+            }).ToList();
+
+            var pickCandidates = allStations.Where(s => s.Type == "Pick").ToList();
+            Assert.AreEqual(2, pickCandidates.Count);
+
+            var mockGrpc = new MockGrpcRobotMonitorClient();
+            var service = new ContinuousDispatchService(null, new MockRcsTaskClient(), null, mockGrpc);
+
+            // 即使一侧小车多、另一侧小车少 (如右侧 5 台，左侧 1 台)，由于 WarehouseMap1 是独立单区块对单上货口，直接持续均匀派发
+            mockGrpc.Robots = new List<WesRobotMonitoringDto>
+            {
+                new WesRobotMonitoringDto { Id = 1, GridX = 11, GridY = 22, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 2, GridX = 25, GridY = 22, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 3, GridX = 24, GridY = 22, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 4, GridX = 23, GridY = 22, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 5, GridX = 22, GridY = 22, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 6, GridX = 21, GridY = 22, LinearSpeed = 0f, HasCargo = false }
+            };
+
+            int pick205Count = 0;
+            int pick206Count = 0;
+            for (int i = 0; i < 20; i++)
+            {
+                var chosen = await service.SelectPickStationAsync(allStations, pickCandidates, new Random(i), CancellationToken.None);
+                if (chosen.Id == 205) pick205Count++;
+                else if (chosen.Id == 206) pick206Count++;
+            }
+
+            Assert.AreEqual(10, pick205Count, "独立 1 对 1 上货口拓扑下，上货口 205 必须持续均匀接单，绝不发生单侧饿死");
+            Assert.AreEqual(10, pick206Count, "独立 1 对 1 上货口拓扑下，上货口 206 必须持续均匀接单");
+        }
+
+        [TestMethod]
+        public async Task ContinuousDispatchService_SelectPickStation_MultiBlockPick_PrefersMostWaitingRobots()
+        {
+            // 构造拓扑：上货口-1 空间邻接 2 个独立等待区块 (A 区 X: 2..5, Y: 10; B 区 X: 7..10, Y: 10; 上货口-1 位于 (6, 10))
+            // 上货口-2 空间邻接 1 个独立等待区块 (C 区 X: 15..18, Y: 10; 上货口-2 位于 (19, 10))
+            var pick1 = new RcsStationDto { Id = 1, Name = "上货口-1", Type = "Pick", X = 6, Y = 10 };
+            var pick2 = new RcsStationDto { Id = 2, Name = "上货口-2", Type = "Pick", X = 19, Y = 10 };
+
+            var allStations = new List<RcsStationDto> { pick1, pick2 };
+            for (int x = 2; x <= 5; x++) allStations.Add(new RcsStationDto { Id = 10 + x, Name = $"等待位-A-{x}", Type = "Waiting", X = x, Y = 10 });
+            for (int x = 7; x <= 10; x++) allStations.Add(new RcsStationDto { Id = 20 + x, Name = $"等待位-B-{x}", Type = "Waiting", X = x, Y = 10 });
+            for (int x = 15; x <= 18; x++) allStations.Add(new RcsStationDto { Id = 30 + x, Name = $"等待位-C-{x}", Type = "Waiting", X = x, Y = 10 });
+
+            var pickCandidates = new List<RcsStationDto> { pick1, pick2 };
+
+            var mockGrpc = new MockGrpcRobotMonitorClient();
+            var service = new ContinuousDispatchService(null, new MockRcsTaskClient(), null, mockGrpc);
+
+            // 当上货口-1 的多个区块内停靠了较多小车时 (4 台停在 A/B 区)，而上货口-2 仅 1 台停在 C 区
+            mockGrpc.Robots = new List<WesRobotMonitoringDto>
+            {
+                new WesRobotMonitoringDto { Id = 1, GridX = 5, GridY = 10, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 2, GridX = 4, GridY = 10, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 3, GridX = 7, GridY = 10, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 4, GridX = 8, GridY = 10, LinearSpeed = 0f, HasCargo = false },
+                new WesRobotMonitoringDto { Id = 5, GridX = 18, GridY = 10, LinearSpeed = 0f, HasCargo = false }
+            };
+
+            var selected = await service.SelectPickStationAsync(allStations, pickCandidates, new Random(42), CancellationToken.None);
+            Assert.IsNotNull(selected);
+            Assert.AreEqual(1, selected.Id, "当存在连接多个等待区块的上货口且积压较多车辆时，应优先向其发单泄洪");
+        }
 
         [TestMethod]
         public void TaskManager_Idempotency_SameTask_ReturnsExistingWithoutDuplication()

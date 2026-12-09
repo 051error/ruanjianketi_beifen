@@ -195,6 +195,32 @@ namespace WarehouseGridSimulation.Core.Traffic
             }
 
             // -------------------------------------------------------------
+            // Tier 0 专属策略：等待区内部互锁死锁极速就地转正 (Waiting-Zone Early Settlement)
+            // -------------------------------------------------------------
+            if (engine.SortingCoordinator != null && engine.WaitingRouter != null)
+            {
+                foreach (var cycle in report.DeadlockCycles)
+                {
+                    foreach (int rId in cycle.Agents)
+                    {
+                        var r = engine.GetRobot(rId);
+                        if (r != null &&
+                            r.SortingStage == WarehouseGridSimulation.Core.Tasks.SortingTaskStatus.MovingToWait &&
+                            engine.WaitingRouter.IsInWaitingZone(r.ConfirmedGrid))
+                        {
+                            if (engine.SortingCoordinator.TrySettleRobotInWaitingZone(rId, engine))
+                            {
+                                engine.DeadlockManager.ResetCycle(cycle.Agents, rId, engine.SimulationTime);
+                                engine.ResetDeadlockCheckTime();
+                                engine.Log($"[等待区互锁极速自愈] 机器人 #{rId} 在等待区遭遇互锁，成功就地转正为待命排队车，死锁环瞬间瓦解！");
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // -------------------------------------------------------------
             // 第一级脱困策略：外围单车极速切环 (Victim Selection，耗时 < 1ms)
             // -------------------------------------------------------------
             foreach (var cycle in report.DeadlockCycles)

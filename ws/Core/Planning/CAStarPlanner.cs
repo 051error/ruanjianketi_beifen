@@ -128,7 +128,9 @@ namespace WarehouseGridSimulation.Core.Planning
                     IsConflict,
                     SpaceTimeAStar.MaxTimeSteps,
                     suboptimality: 1.0,
-                    isDynamicBlocked: opt.IsDynamicBlocked);
+                    isDynamicBlocked: opt.IsDynamicBlocked,
+                    applyRackProximityPenalty: opt.ApplyRackProximityPenalty,
+                    preferredParityY: opt.PreferredParityY);
 
                 if (p == null || p.Count == 0)
                 {

@@ -71,6 +71,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         GridPoint? GetPendingReturnTarget(int robotId);
         int? GetAssignedReturnBlockId(int robotId);
         void ClearPendingReturn(int robotId);
+        bool TrySettleRobotInWaitingZone(int robotId, SimulationEngine engine);
         void MarkPlanningStarted(int robotId, long requestId);
         void ReportNavigationResult(int robotId, long requestId, bool success);
     }
@@ -152,6 +153,46 @@ namespace WarehouseGridSimulation.Core.Tasks
             _pendingReturnTargets.Remove(robotId);
             _assignedReturnBlockIds.Remove(robotId);
             _returnNavigationDiagnostics.Remove(robotId);
+        }
+
+        public bool TrySettleRobotInWaitingZone(int robotId, SimulationEngine engine)
+        {
+            // 在等待区内发生资源互锁死锁时，促使涉事返航车在当前所在等待格就地转正接单，并原子化化解在途车目标冲突。
+            // robotId: 拟就地转正的机器人全局唯一编号; engine: 当前仿真引擎实例。
+            if (engine == null) return false;
+            var robot = engine.GetRobot(robotId);
+            if (robot == null) return false;
+
+            var router = GetRouter(engine);
+            if (router == null || !router.IsInWaitingZone(robot.ConfirmedGrid)) return false;
+
+            // 1. 状态就地转移：由返航中 (MovingToWait) 切入排队接单 (MovingToPick)
+            robot.SortingStage = SortingTaskStatus.MovingToPick;
+            robot.IsWaitingForTask = true;
+
+            // 2. 装载直达上货口出站预计算路径 (初始授权为 0，小车保持静止绝对不提前自旋)
+            var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
+            engine.LoadRobotPathWithCentering(robot.Id, path, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
+
+            // 3. 释放自身锁定的区块与预留目标
+            GridPoint settledGrid = robot.ConfirmedGrid;
+            ClearPendingReturn(robotId);
+
+            // 4. 【解决漏洞2：一坑二虎】：排查全场在途返航车，若有车将当前格视为预定目标，撤销并强制促使其重新选位
+            foreach (var otherRobot in engine.Robots)
+            {
+                if (otherRobot.Id != robotId &&
+                    otherRobot.SortingStage == SortingTaskStatus.MovingToWait &&
+                    _pendingReturnTargets.TryGetValue(otherRobot.Id, out var target) &&
+                    target == settledGrid)
+                {
+                    ClearPendingReturn(otherRobot.Id);
+                    engine.Log($"[等待区目标置换] 机器人 #{otherRobot.Id} 预订的等待位 {settledGrid} 已被就地转正车 #{robotId} 入驻，自动触发重新选位改派。");
+                }
+            }
+
+            engine.Log($"[等待区就地转正] 机器人 #{robotId} 在等待位 {settledGrid} 原地转正为待命排队车，死锁对峙成功瓦解。");
+            return true;
         }
 
         public SortingReturnNavigationDiagnostic GetReturnNavigationDiagnostic(int robotId)
@@ -286,29 +327,56 @@ namespace WarehouseGridSimulation.Core.Tasks
             // engine: Current simulation engine that owns the physical fleet and navigation state.
             if (!IsEnabled || engine?.Map == null) return;
             var router = GetRouter(engine);
-            var pick = engine.Map.PickStations.FirstOrDefault();
-            if (router == null || pick == null || _taskManager.LockManager.IsStationLocked(pick.Id)) return;
+            if (router == null) return;
 
-            var robot = engine.Robots
-                .Where(item => item.SortingStage == SortingTaskStatus.MovingToPick && !item.HasCargo && item.CurrentTaskId == null)
-                .Where(item => router.IsExitGrid(item.ConfirmedGrid) && item.LinearVelocity <= item.Config.SpeedTolerance)
-                .OrderBy(item => item.Id)
-                .FirstOrDefault();
-            if (robot == null) return;
+            var pickStations = engine.Map.PickStations.ToList();
+            if (pickStations.Count == 0) return;
 
-            var task = _taskManager.TryAssignNext(robot.Id, engine.SimulationTime);
-            if (task == null || !_taskManager.LockManager.TryAcquireLock(pick.Id, robot.Id)) return;
-
-            _taskManager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, engine.SimulationTime);
-            robot.IsWaitingForTask = false;
-            robot.CurrentTaskId = task.TaskId;
-            ClearPendingReturn(robot.Id);
-            if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
+            foreach (var pick in pickStations)
             {
-                var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
-                engine.LoadRobotPathWithCentering(robot.Id, path, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
+                if (_taskManager.LockManager.IsStationLocked(pick.Id)) continue;
+
+                var candidates = engine.Robots
+                    .Where(item => item.SortingStage == SortingTaskStatus.MovingToPick && !item.HasCargo && item.CurrentTaskId == null)
+                    .Where(item => router.IsExitGrid(item.ConfirmedGrid) &&
+                                   (router.GetPickStationForExitGrid(item.ConfirmedGrid)?.Id == pick.Id || pickStations.Count == 1) &&
+                                   item.LinearVelocity <= item.Config.SpeedTolerance)
+                    .ToList();
+                if (candidates.Count == 0) continue;
+
+                // 队首分发综合仲裁：
+                // 1. 距上货工位曼哈顿距离升序 (就近出站)
+                // 2. 所属等待区块排队积压小车总数降序 (排队最多、拥堵最严重的区块优先泄洪，杜绝单侧大编号小车饿死)
+                // 3. 在队首等待时间降序 (FIFO 公平防饥饿)
+                // 4. 小车编号升序 (保底确定性)
+                var robot = candidates
+                    .OrderBy(item => item.ConfirmedGrid.ManhattanDistance(pick.Position))
+                    .ThenByDescending(item =>
+                    {
+                        var block = router.GetBlockByGrid(item.ConfirmedGrid);
+                        return block != null ? engine.Robots.Count(r => block.GridSet.Contains(r.ConfirmedGrid)) : 0;
+                    })
+                    .ThenByDescending(item => engine.ReservationManager?.GetRobotWaitTime(item.Id) ?? 0f)
+                    .ThenBy(item => item.Id)
+                    .FirstOrDefault();
+
+                if (robot == null) continue;
+
+                var task = _taskManager.TryAssignNext(robot.Id, engine.SimulationTime, pick.Id)
+                           ?? (pickStations.Count == 1 ? _taskManager.TryAssignNext(robot.Id, engine.SimulationTime) : null);
+                if (task == null || !_taskManager.LockManager.TryAcquireLock(pick.Id, robot.Id)) continue;
+
+                _taskManager.Advance(task.TaskId, SortingTaskStatus.MovingToPick, engine.SimulationTime);
+                robot.IsWaitingForTask = false;
+                robot.CurrentTaskId = task.TaskId;
+                ClearPendingReturn(robot.Id);
+                if (!robot.Controller.HasPath || robot.Controller.IsPathCompleted)
+                {
+                    var path = router.GetPrecomputedPathToPick(robot.ConfirmedGrid);
+                    engine.LoadRobotPathWithCentering(robot.Id, path, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
+                }
+                engine.Log($"[分拣任务派发] 任务 #{task.TaskId} 已分配给上货工位 [{pick.Name}] 队首机器人 #{robot.Id}。");
             }
-            engine.Log($"[分拣任务派发] 任务 #{task.TaskId} 已分配给队首机器人 #{robot.Id}。");
         }
 
         public void EnsurePendingTasks(SimulationEngine engine, int targetPendingCount)
@@ -434,10 +502,17 @@ namespace WarehouseGridSimulation.Core.Tasks
         {
             // Grants pick-grid entry only to the robot holding the corresponding station lock.
             // engine: Current simulation engine; router: Waiting-zone topology and pick-grid definition.
-            var pickStation = engine.Map.PickStations.FirstOrDefault();
-            if (pickStation == null) return;
+            var pickStations = engine.Map.PickStations.ToList();
+            if (pickStations.Count == 0) return;
+            var pickStationsByGrid = pickStations.ToDictionary(s => s.Position);
             engine.StationAuthorizationGuard = (robotId, grid) =>
-                grid != router.PickGrid || _taskManager.LockManager.GetHoldingRobotId(pickStation.Id) == robotId;
+            {
+                if (pickStationsByGrid.TryGetValue(grid, out var pickStation))
+                {
+                    return _taskManager.LockManager.GetHoldingRobotId(pickStation.Id) == robotId;
+                }
+                return true;
+            };
         }
 
         private void RequestDropNavigation(IReadOnlyList<SimulatedRobot> robots, IReadOnlyList<SortingTaskSnapshot> taskSnapshots)

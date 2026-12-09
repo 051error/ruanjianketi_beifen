@@ -195,14 +195,6 @@ namespace WarehouseGridSimulation.Core.Traffic
                     continue;
                 }
 
-                // 处于等待区内的小车属于工艺队列有序排队，绝非死锁停滞，坚决不纳入停滞重规划候选车
-                if (waitingZoneGrids.Contains(r.ConfirmedGrid))
-                {
-                    _lastProgressGrid[r.Id] = r.ConfirmedGrid;
-                    _lastProgressTime[r.Id] = currentSimSeconds;
-                    continue;
-                }
-
                 // 排除合法旋转与运动状态：处于旋转模式、具有显著角速度、具有线速度或发生栅格位移，均非死锁停滞
                 bool isRotating = r.MotionState == RobotMotionState.TurningLeft ||
                                   r.MotionState == RobotMotionState.TurningRight ||

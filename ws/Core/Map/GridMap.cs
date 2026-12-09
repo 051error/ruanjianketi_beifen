@@ -20,6 +20,12 @@ namespace WarehouseGridSimulation.Core.Map
 
         private readonly HashSet<GridPoint> _obstacles;
         private readonly Dictionary<int, Station> _stations;
+        public const float DefaultRackProximityPenalty = 1.2f;
+        public const float DefaultPickCorridorPenalty = 15.0f;
+        private bool _rackProximityDirty = true;
+        private bool _pickCorridorDirty = true;
+        private readonly HashSet<GridPoint> _rackAdjacentGrids = new();
+        private readonly Dictionary<GridPoint, GridPoint> _pickCorridorByGrid = new();
 
         public IReadOnlyCollection<GridPoint> Obstacles => _obstacles;
         public IReadOnlyCollection<Station> Stations => _stations.Values;
@@ -59,14 +65,108 @@ namespace WarehouseGridSimulation.Core.Map
         public void SetObstacle(GridPoint point, bool isObstacle)
         {
             if (!IsInside(point)) return;
-            if (isObstacle) _obstacles.Add(point);
-            else _obstacles.Remove(point);
+            bool changed = isObstacle ? _obstacles.Add(point) : _obstacles.Remove(point);
+            if (changed)
+            {
+                _rackProximityDirty = true;
+                _pickCorridorDirty = true;
+            }
+        }
+
+        /// <summary>
+        /// 获取当前栅格是否与货架障碍物实体正交相邻 (上下左右 1 格邻域)。
+        /// </summary>
+        public bool IsNearObstacle(GridPoint point)
+        {
+            EnsureRackProximityCache();
+            return _rackAdjacentGrids.Contains(point);
+        }
+
+        /// <summary>
+        /// 获取栅格靠近货架障碍物的通道通行附加代价。
+        /// 规则：
+        /// - 与货架障碍物相邻的可通行通道栅格赋予 DefaultRackProximityPenalty 惩罚；
+        /// - 终点临近豁免：若目标栅格本身临近货架，小车在最后临近目标 (ManhattanDistance <= 1) 时豁免惩罚，确保能顺畅进出作业工位。
+        /// </summary>
+        public float GetRackProximityCost(GridPoint point, GridPoint goal)
+        {
+            if (point == goal) return 0f;
+            EnsureRackProximityCache();
+            if (!_rackAdjacentGrids.Contains(point)) return 0f;
+
+            // 终点临近豁免：进入目标周围 1 格以内时免除惩罚
+            if (point.ManhattanDistance(goal) <= 1) return 0f;
+
+            return DefaultRackProximityPenalty;
+        }
+
+        private void EnsureRackProximityCache()
+        {
+            if (!_rackProximityDirty) return;
+            _rackAdjacentGrids.Clear();
+            var dirs = new (int X, int Y)[] { (0, 1), (0, -1), (1, 0), (-1, 0) };
+            foreach (var obs in _obstacles)
+            {
+                foreach (var (dx, dy) in dirs)
+                {
+                    var p = new GridPoint(obs.X + dx, obs.Y + dy);
+                    if (IsInside(p) && !_obstacles.Contains(p))
+                    {
+                        _rackAdjacentGrids.Add(p);
+                    }
+                }
+            }
+            _rackProximityDirty = false;
+        }
+
+        /// <summary>
+        /// 获取小车路径经过上货口及其关键出站咽喉通道时的保护通行惩罚。
+        /// </summary>
+        public float GetPickCorridorPenalty(GridPoint point, GridPoint start, GridPoint goal)
+        {
+            // 获取小车借道穿行上货口出站通道的惩罚代价并在正当作业时精准豁免。
+            // point: 当前待评估通行的目标栅格; start: 规划任务起点栅格; goal: 规划任务终点栅格。
+            if (point == goal || point == start) return 0f;
+            EnsurePickCorridorCache();
+            if (!_pickCorridorByGrid.TryGetValue(point, out var pickPos)) return 0f;
+
+            // 双向豁免：起点属于该上货口区域 (出港发车) 或终点属于该上货口区域 (进港接单) 免收惩罚
+            if (start == pickPos || start.ManhattanDistance(pickPos) <= 1) return 0f;
+            if (goal == pickPos || goal.ManhattanDistance(pickPos) <= 1) return 0f;
+
+            return DefaultPickCorridorPenalty;
+        }
+
+        private void EnsurePickCorridorCache()
+        {
+            if (!_pickCorridorDirty) return;
+            _pickCorridorByGrid.Clear();
+            var waitingPosSet = new HashSet<GridPoint>(WaitingStations.Select(s => s.Position));
+            var dirs = new (int X, int Y)[] { (0, 1), (0, -1), (1, 0), (-1, 0) };
+
+            foreach (var pick in PickStations)
+            {
+                // 1. 上货工位自身纳入保护
+                _pickCorridorByGrid[pick.Position] = pick.Position;
+
+                // 2. 上货工位直通主干道的可通行咽喉出站网格纳入保护
+                foreach (var (dx, dy) in dirs)
+                {
+                    var exitPt = new GridPoint(pick.Position.X + dx, pick.Position.Y + dy);
+                    if (IsWalkable(exitPt) && !waitingPosSet.Contains(exitPt))
+                    {
+                        _pickCorridorByGrid[exitPt] = pick.Position;
+                    }
+                }
+            }
+            _pickCorridorDirty = false;
         }
 
         public void AddStation(Station station)
         {
             if (station == null) throw new ArgumentNullException(nameof(station));
             _stations[station.Id] = station;
+            _pickCorridorDirty = true;
         }
 
         public Station GetStation(int id)
