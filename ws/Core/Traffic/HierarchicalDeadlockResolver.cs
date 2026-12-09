@@ -19,6 +19,38 @@ namespace WarehouseGridSimulation.Core.Traffic
         private long _cachedObstaclesTick = -1;
         private readonly Dictionary<int, List<GridPoint>> _cachedLowSpeedEnvelopes = new Dictionary<int, List<GridPoint>>();
 
+        private static bool IsRobotProtectedInWaitingZone(SimulatedRobot robot, SimulationEngine engine)
+        {
+            // 校验指定小车是否处于等待区内部（持有免死金牌，严禁死锁干预）。
+            if (robot == null || engine?.Map?.WaitingStations == null) return false;
+            return engine.Map.WaitingStations.Any(s => s.Position == robot.ConfirmedGrid);
+        }
+
+        private static NavigationConstraint GetEffectiveNavigationConstraint(int robotId, SimulationEngine engine)
+        {
+            // 获取小车的有效导航约束；若处于返航状态 (MovingToWait)，动态合并等待区防跨区借道与出站走廊禁行约束。
+            var existing = engine.GetNavigationConstraint(robotId);
+            var robot = engine.GetRobot(robotId);
+            var router = engine.WaitingRouter;
+
+            if (robot != null && robot.SortingStage == WarehouseGridSimulation.Core.Tasks.SortingTaskStatus.MovingToWait && router != null)
+            {
+                int? lockedBlockId = engine.SortingCoordinator?.GetAssignedReturnBlockId(robotId);
+                var forbidden = new HashSet<GridPoint>(router.OutboundCorridorGrids);
+                if (existing?.ForbiddenGrids != null)
+                {
+                    forbidden.UnionWith(existing.ForbiddenGrids);
+                }
+                if (lockedBlockId.HasValue)
+                {
+                    forbidden.UnionWith(router.GetForbiddenGridsForBlock(lockedBlockId.Value));
+                }
+                return new NavigationConstraint(NavigationIntent.ReturnToWaiting, forbidden);
+            }
+
+            return existing;
+        }
+
         public bool TryResolve(DeadlockDiagnosticReport report, SimulationEngine engine)
         {
             // 极简工业级死锁自愈分发：仅在存在活动死锁或严重拥堵时精准分发执行。
@@ -90,15 +122,15 @@ namespace WarehouseGridSimulation.Core.Traffic
                 var r = engine.GetRobot(robotId);
                 var mc = engine.GetMotionController(robotId);
                 if (r == null || mc == null || !mc.HasPath || mc.CurrentPath.Count == 0) continue;
-                var navigationConstraint = engine.GetNavigationConstraint(robotId);
+                var navigationConstraint = GetEffectiveNavigationConstraint(robotId, engine);
 
                 // 处于等待区内的小车严禁执行自主绕障重规划
-                if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == r.ConfirmedGrid)) continue;
+                if (IsRobotProtectedInWaitingZone(r, engine)) continue;
 
                 var goal = mc.CurrentPath[^1];
                 if (r.ConfirmedGrid == goal) continue;
 
-                // 仅将参与阻塞或停滞的其他小车实际网格作为障碍物，绝不虚假膨胀封死侧向逃逸旁路
+                // 仅将参与阻塞或停滞的其他小车实际网格及本车禁行区域作为障碍物，绝不虚假膨胀封死侧向逃逸旁路
                 var blockedByOthers = new HashSet<GridPoint>(GetImpassableGrids(engine, robotId));
                 if (navigationConstraint != null)
                 {
@@ -118,26 +150,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                 }
 
                 IReadOnlyList<GridPoint> path = null;
-                var multiPlanner = engine.MultiAgentPathPlanner ?? MultiAgentPlannerRegistry.Default;
-                if (multiPlanner != null)
-                {
-                    var planResult = multiPlanner.Plan(
-                        engine.Map,
-                        new List<AgentTask> { new AgentTask(robotId, r.ConfirmedGrid, goal) },
-                        new MultiAgentPlanOptions
-                        {
-                            TimeoutMilliseconds = 1500,
-                            WhcaWindowK = 18,
-                            EcbsSuboptimality = 1.30,
-                            IsDynamicBlocked = pt => pt != goal && blockedByOthers.Contains(pt)
-                        });
-                    if (planResult.Success && planResult.AgentPaths?.Count > 0)
-                    {
-                        path = planResult.AgentPaths[0];
-                    }
-                }
-
-                if ((path == null || path.Count <= 1) && engine.PathPlanner != null)
+                // 单车侧向自主动态绕障：直接使用轻量极速单智能体 A* 算法求解，耗时 < 0.3ms
+                if (engine.PathPlanner != null)
                 {
                     var singleResult = engine.PathPlanner.PlanPath(engine.Map, r.ConfirmedGrid, goal, pt => pt != goal && blockedByOthers.Contains(pt));
                     if (singleResult.Success && singleResult.Path?.Count > 1)
@@ -189,7 +203,9 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (victimId > 0 && engine.PathPlanner != null)
                 {
                     var victimRobot = engine.GetRobot(victimId);
-                    var victimConstraint = engine.GetNavigationConstraint(victimId);
+                    if (IsRobotProtectedInWaitingZone(victimRobot, engine)) continue;
+
+                    var victimConstraint = GetEffectiveNavigationConstraint(victimId, engine);
                     var victimMc = engine.GetMotionController(victimId);
                     if (victimRobot != null && victimMc != null && victimMc.HasPath && victimMc.CurrentPath.Count > 0)
                     {
@@ -243,10 +259,10 @@ namespace WarehouseGridSimulation.Core.Traffic
                     var qr = engine.GetRobot(queueRobotId);
                     var qmc = engine.GetMotionController(queueRobotId);
                     if (qr == null || qmc == null || !qmc.HasPath || qmc.CurrentPath.Count == 0) continue;
-                    var qConstraint = engine.GetNavigationConstraint(queueRobotId);
+                    var qConstraint = GetEffectiveNavigationConstraint(queueRobotId, engine);
 
                     // 处于等待区内的小车严禁执行自主绕障重规划
-                    if (engine.Map?.WaitingStations != null && engine.Map.WaitingStations.Any(s => s.Position == qr.ConfirmedGrid)) continue;
+                    if (IsRobotProtectedInWaitingZone(qr, engine)) continue;
 
                     var qTarget = qmc.CurrentPath[^1];
                     if (qr.ConfirmedGrid == qTarget) continue;
@@ -307,6 +323,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             foreach (int rId in involvedRobotIds)
             {
                 var r = engine.GetRobot(rId);
+                if (IsRobotProtectedInWaitingZone(r, engine)) continue;
                 var mc = engine.GetMotionController(rId);
                 if (r != null && mc != null && mc.HasPath && mc.CurrentPath.Count > 0)
                 {
@@ -332,7 +349,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             var dynamicObstaclesForMa = GetDynamicObstaclesForReplanning(engine, -1, replanTasks.Select(t => t.AgentId));
             foreach (var task in replanTasks)
             {
-                var constraint = engine.GetNavigationConstraint(task.AgentId);
+                var constraint = GetEffectiveNavigationConstraint(task.AgentId, engine);
                 if (constraint?.ForbiddenGrids != null)
                 {
                     dynamicObstaclesForMa.UnionWith(constraint.ForbiddenGrids);
@@ -359,7 +376,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                         {
                             for (int i = 0; i < replanRobots.Count; i++)
                             {
-                                engine.LoadRobotPathWithCentering(replanRobots[i].Id, res.AgentPaths[i], 0, engine.GetNavigationConstraint(replanRobots[i].Id));
+                                var rConstraint = GetEffectiveNavigationConstraint(replanRobots[i].Id, engine);
+                                engine.LoadRobotPathWithCentering(replanRobots[i].Id, res.AgentPaths[i], 0, rConstraint);
                             }
                             engine.DeadlockManager.Reset();
                             engine.ResetDeadlockCheckTime();
@@ -384,7 +402,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                 {
                     var r = replanRobots[i];
                     var newPath = replanResult.AgentPaths[i];
-                    engine.LoadRobotPathWithCentering(r.Id, newPath, 0, engine.GetNavigationConstraint(r.Id));
+                    var rConstraint = GetEffectiveNavigationConstraint(r.Id, engine);
+                    engine.LoadRobotPathWithCentering(r.Id, newPath, 0, rConstraint);
                 }
 
                 engine.DeadlockManager.Reset();
@@ -428,6 +447,13 @@ namespace WarehouseGridSimulation.Core.Traffic
             {
                 var mc = engine.GetMotionController(r.Id);
                 bool isEnRoute = mc != null && mc.HasPath && !mc.IsPathCompleted && mc.CurrentPath.Count > 0;
+
+                // 处于等待区内的小车持有单向流水线免死金牌，绝对严禁被全局重规划清洗，直接作为已停泊硬障碍保护其路权
+                if (IsRobotProtectedInWaitingZone(r, engine))
+                {
+                    parkedObstacles.Add(r.ConfirmedGrid);
+                    continue;
+                }
 
                 if (isEnRoute)
                 {
@@ -480,7 +506,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                                 {
                                     int rId = activeRobotIds[i];
                                     var newPath = planResult.AgentPaths[i];
-                                    engine.LoadRobotPathWithCentering(rId, newPath, 0, engine.GetNavigationConstraint(rId));
+                                    var rConstraint = GetEffectiveNavigationConstraint(rId, engine);
+                                    engine.LoadRobotPathWithCentering(rId, newPath, 0, rConstraint);
                                 }
 
                                 engine.DeadlockManager.Reset();

@@ -193,13 +193,36 @@ namespace WarehouseGridSimulation.Core.Traffic
             return FindBestWaitingGridForReturn(robotGrid, occupiedOrReservedGrids, null);
         }
 
+        public WaitingZoneBlock GetBlockByGrid(GridPoint pt)
+        {
+            // 获取指定网格所属的等待区块，若不属于任何等待区则返回 null。
+            // pt: 待查询的二维网格坐标。
+            return _blocks.FirstOrDefault(b => b.GridSet.Contains(pt));
+        }
+
+        public IReadOnlyCollection<GridPoint> GetForbiddenGridsForBlock(int targetBlockId)
+        {
+            // 获取除目标等待区块以外的所有其他等待区块的全部栅格集合（用于防跨区借道隔离）。
+            // targetBlockId: 允许通行的目标等待区块编号。
+            var forbidden = new HashSet<GridPoint>();
+            foreach (var b in _blocks)
+            {
+                if (b.Id != targetBlockId)
+                {
+                    forbidden.UnionWith(b.Grids);
+                }
+            }
+            return forbidden;
+        }
+
         public GridPoint? FindBestWaitingGridForReturn(
             GridPoint? robotGrid,
             IEnumerable<GridPoint> occupiedOrReservedGrids,
-            IEnumerable<GridPoint> pendingReturnTargets)
+            IEnumerable<GridPoint> pendingReturnTargets,
+            int? lockedBlockId = null)
         {
-            // 根据连续物理区块划分、1/3 返航目标极差动态削峰平抑及就近原则择优选择目标排队栅格。
-            // robotGrid: 小车当前所在栅格（可选）; occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合; pendingReturnTargets: 当前已分配给在途返航车的目标栅格集合。
+            // 根据连续物理区块划分、目标区块永久锁定、1/3 返航目标极差动态削峰平抑及就近原则择优选择目标排队栅格。
+            // robotGrid: 小车当前所在栅格（可选）; occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合; pendingReturnTargets: 当前已分配给在途返航车的目标栅格集合; lockedBlockId: 可选的已永久锁定目标区块编号。
             var occupiedSet = occupiedOrReservedGrids != null
                 ? new HashSet<GridPoint>(occupiedOrReservedGrids)
                 : new HashSet<GridPoint>();
@@ -210,7 +233,22 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             if (_blocks.Count == 0) return null;
 
-            // 1. 统计各连续区块的空闲车位 (未被物理占用且未被设置为返航目标点) 与已设返航目标数
+            // 1. 若小车已锁定目标区块，严格仅在该指定区块内部选位，坚决禁止跨区块重分配与 1/3 平抑
+            if (lockedBlockId.HasValue)
+            {
+                var lockedBlock = _blocks.FirstOrDefault(b => b.Id == lockedBlockId.Value);
+                if (lockedBlock != null)
+                {
+                    var freeInLocked = lockedBlock.Grids.Where(g => !occupiedSet.Contains(g)).ToList();
+                    if (freeInLocked.Count > 0)
+                    {
+                        return PickFarthestGridFromPick(freeInLocked, lockedBlock);
+                    }
+                }
+                return null;
+            }
+
+            // 2. 统计各连续区块的空闲车位 (未被物理占用且未被设置为返航目标点) 与已设返航目标数
             var blockStats = _blocks.Select(b =>
             {
                 var freeGrids = b.Grids.Where(g => !occupiedSet.Contains(g)).ToList();

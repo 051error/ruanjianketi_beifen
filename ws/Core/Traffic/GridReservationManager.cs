@@ -23,6 +23,8 @@ namespace WarehouseGridSimulation.Core.Traffic
 
         // 机器人等待时间统计 (秒)
         private readonly Dictionary<int, float> _waitTimes = new Dictionary<int, float>();
+        // 机器人长等待告警上次触发的时间记录 (用于 3.0 秒周期性节流防刷屏)
+        private readonly Dictionary<int, float> _lastLongWaitWarningTimes = new Dictionary<int, float>();
         // 机器人历史确认地标足迹 (用于三格移动闭塞延迟一格安全释放)
         private readonly Dictionary<int, List<GridPoint>> _confirmedFootprints = new Dictionary<int, List<GridPoint>>();
         // 机器人位于卸货工位时刚性保留的身后出口门禁栅格
@@ -47,6 +49,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             _reservedGrids.Clear();
             _reservedEdges.Clear();
             _waitTimes.Clear();
+            _lastLongWaitWarningTimes.Clear();
             _confirmedFootprints.Clear();
             _dropStationDoorGrids.Clear();
         }
@@ -145,6 +148,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             foreach (var key in occupiedKeysToRemove) _occupiedGrids.Remove(key);
 
             _waitTimes.Remove(robotId);
+            _lastLongWaitWarningTimes.Remove(robotId);
             _confirmedFootprints.Remove(robotId);
             _dropStationDoorGrids.Remove(robotId);
         }
@@ -264,11 +268,12 @@ namespace WarehouseGridSimulation.Core.Traffic
             }
 
             _waitTimes[robotId] = 0f;
+            _lastLongWaitWarningTimes.Remove(robotId);
             return true;
         }
 
         /// <summary>
-        /// 累加机器人等待时间，达到阈值时触发长等待告警。
+        /// 累加机器人等待时间，达到阈值时按 3.0 秒周期节流触发长等待告警。
         /// </summary>
         public void AccumulateWaitTime(int robotId, GridPoint blockedAt, float dt, string reason)
         {
@@ -279,9 +284,13 @@ namespace WarehouseGridSimulation.Core.Traffic
             t += dt;
             _waitTimes[robotId] = t;
 
-            if (t >= LongWaitThresholdSeconds)
+            if (t >= LongWaitThresholdSeconds - 0.001f)
             {
-                LongWaitDetected?.Invoke(robotId, blockedAt, t, reason);
+                if (!_lastLongWaitWarningTimes.TryGetValue(robotId, out float lastWarn) || (t - lastWarn) >= 3.0f - 0.001f)
+                {
+                    _lastLongWaitWarningTimes[robotId] = t;
+                    LongWaitDetected?.Invoke(robotId, blockedAt, t, reason);
+                }
             }
         }
 

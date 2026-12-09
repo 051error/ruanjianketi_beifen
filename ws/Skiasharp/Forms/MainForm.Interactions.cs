@@ -54,6 +54,7 @@ namespace WarehouseGridSimulation.Skia.Forms
                 UpdateModeControlsLayout();
                 UpdateManualControlButtons();
                 UpdateSortingManualControlButtons();
+                _renderer?.ResetSmoothPoses();
                 if (_uiController.CurrentMode == SimulationMode.Sorting)
                 {
                     UpdateRobotStatusList(true);

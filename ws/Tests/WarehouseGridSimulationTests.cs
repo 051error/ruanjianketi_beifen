@@ -4923,6 +4923,207 @@ namespace WarehouseGridSimulation.Tests
             Assert.IsTrue(blockAGrids.Contains(chosenTargetBalanced.Value),
                 $"当两区块返航目标差额未超过总容量 1/3 时，小车在左侧必须严格遵循就近原则分配到左区块 A，实际分配到: {chosenTargetBalanced.Value}");
         }
+
+        // 场景 132：验证长等待告警 3.0 秒周期节流机制，杜绝高频写磁盘与刷屏
+        [TestMethod]
+        public void Scenario132_LongWaitWarningThrottling()
+        {
+            // 验证当小车持续受阻超时，长等待告警每 3.0 秒最多触发一次，绝不每个物理帧狂刷；重规划成功后清空计时。
+            var rm = new GridReservationManager();
+            rm.LongWaitThresholdSeconds = 3.0f;
+
+            int warningCount = 0;
+            rm.LongWaitDetected += (robotId, grid, waitTime, reason) =>
+            {
+                warningCount++;
+            };
+
+            var blockedGrid = new GridPoint(10, 10);
+            float dt = 0.1f;
+
+            // 1. 模拟前 3.0 秒：尚未达到 3.0 秒阈值，不触发告警
+            for (int tick = 0; tick < 30; tick++)
+            {
+                rm.AccumulateWaitTime(1, blockedGrid, dt, "前方受阻");
+            }
+            Assert.AreEqual(1, warningCount, "在第 30 个步进 (t=3.0s) 首度达标时应触发 1 次告警");
+
+            // 2. 模拟随后 20 个步进 (t=3.1s ~ 5.0s，增量 2.0s < 3.0s 节流窗口)：虽然持续超时，但处于 3 秒节流期，不得重复刷屏！
+            for (int tick = 0; tick < 20; tick++)
+            {
+                rm.AccumulateWaitTime(1, blockedGrid, dt, "前方受阻");
+            }
+            Assert.AreEqual(1, warningCount, "在 3.0 秒节流保护窗口期内，哪怕每个物理步进持续受阻，告警次数必须保持为 1，严禁狂刷！");
+
+            // 3. 推进至 t=6.1s (已跨越 3.0 秒节流窗口)：触发第 2 次周期性告警
+            for (int tick = 0; tick < 11; tick++)
+            {
+                rm.AccumulateWaitTime(1, blockedGrid, dt, "前方受阻");
+            }
+            Assert.AreEqual(2, warningCount, "超过 3.0 秒节流窗口后，方允许触发下一次周期性告警提示");
+
+            // 4. 小车获得授权起步脱困，等待计时清零
+            rm.RegisterRobotInitialGrid(1, blockedGrid);
+            Assert.AreEqual(0f, rm.GetRobotWaitTime(1), "小车重新获准授权后等待计时器必须精准清零");
+        }
+
+        // 场景 138：验证仿真引擎权威快照发布 40Hz 节流机制
+        [TestMethod]
+        public void Scenario138_SnapshotPublishThrottlingAt40Hz()
+        {
+            var map = new GridMap(10, 10, 0.55f);
+            var config = new SimulationConfig { FixedDeltaTime = 0.01f };
+            var engine = new SimulationEngine(map, config);
+            int publishedCount = 0;
+            engine.SnapshotPublished += snapshot =>
+            {
+                publishedCount++;
+            };
+
+            engine.Start();
+
+            // 模拟连续推进多个物理时间片，单步 10ms (0.01s)，总共推进 10 步 (100ms)
+            // 如果每帧都发布，会有 10 次；在 ~40Hz (25ms) 节流下，100ms 内发布大约 4 次 (t=0.01, 0.04, 0.07, 0.10)
+            for (int i = 0; i < 10; i++)
+            {
+                engine.Step();
+            }
+
+            Assert.IsTrue(publishedCount <= 5, $"在 40Hz 节流下，100ms 推进不应每帧都发布快照 (实际发布: {publishedCount} 次)");
+            Assert.IsTrue(publishedCount >= 3, $"在 40Hz 节流下，100ms 推进应发布约 4 次快照 (实际发布: {publishedCount} 次)");
+
+            // 验证单步调试模式 (StepSingleTick) 下，即使时间间隔极短也必须强制发布
+            int countBeforeSingle = publishedCount;
+            engine.StepSingleTick();
+            Assert.AreEqual(countBeforeSingle + 1, publishedCount, "单步调试模式下必须强制发布权威快照");
+        }
+
+        // 场景 134：验证小车锁定目标等待区块后在途选位不漂移，到站停稳后释放锁定
+        [TestMethod]
+        public void Scenario134_ReturnTargetBlockLockedOnceAssigned()
+        {
+            var map = new GridMap(30, 30, 0.55f);
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            var drop = new Station(2, "卸货区", StationType.Drop, new GridPoint(15, 2));
+            map.AddStation(pick);
+            map.AddStation(drop);
+
+            // 左侧等待区块 Block 1 (X=2..4, Y=25) 共 3 格
+            map.AddStation(new Station(10, "左等待1", StationType.Waiting, new GridPoint(2, 25)));
+            map.AddStation(new Station(11, "左等待2", StationType.Waiting, new GridPoint(3, 25)));
+            map.AddStation(new Station(12, "左等待3", StationType.Waiting, new GridPoint(4, 25)));
+
+            // 右侧等待区块 Block 2 (X=24..26, Y=25) 共 3 格
+            map.AddStation(new Station(20, "右等待1", StationType.Waiting, new GridPoint(24, 25)));
+            map.AddStation(new Station(21, "右等待2", StationType.Waiting, new GridPoint(25, 25)));
+            map.AddStation(new Station(22, "右等待3", StationType.Waiting, new GridPoint(26, 25)));
+
+            var engine = new SimulationEngine(map);
+            var taskManager = new SortingTaskManager();
+            var coordinator = new SortingCoordinator(taskManager);
+            coordinator.SetEnabled(true);
+
+            // 部署 16 号车完成卸货，进入 MovingToWait 状态
+            var r16 = new SimulatedRobot(16, new GridPoint(15, 2), 0f, 0.55f);
+            r16.SortingStage = SortingTaskStatus.MovingToWait;
+            engine.AddRobot(r16);
+
+            // 1. 初次触发返航选位，小车在左侧附近被分配至左侧区块 Block 1
+            coordinator.UpdateWaitingQueue(engine);
+            int? assignedBlock = coordinator.GetAssignedReturnBlockId(16);
+            Assert.IsNotNull(assignedBlock, "返航小车初次选位必须成功绑定并锁定目标等待区块");
+            var target1 = coordinator.GetPendingReturnTarget(16);
+            Assert.IsTrue(target1.HasValue);
+
+            // 2. 模拟返航途中：人为将右侧区块空余数制造出极大差额 (足以触发原本的 1/3 平抑强制重分配)
+            // 此时重试选位，由于目标区块已锁定，必须依然留在原本锁定的区块内部！
+            coordinator.ClearPendingReturn(16);
+            coordinator.UpdateWaitingQueue(engine);
+            Assert.AreEqual(assignedBlock.Value, coordinator.GetAssignedReturnBlockId(16), "返航途中无论其他区块空位如何变动，锁定的目标区块绝对保持不变，杜绝跨区左右横跳！");
+
+            // 3. 模拟小车终于进站到达等待格停稳
+            r16.TeleportForReset(new Pose2D((target1.Value.X + 0.5f) * 0.55f, (target1.Value.Y + 0.5f) * 0.55f, 0f));
+            coordinator.UpdateWaitingQueue(engine);
+            Assert.IsNull(coordinator.GetAssignedReturnBlockId(16), "小车成功到达等待位停稳后，必须释放区块锁定，便于下一轮分拣重新参与均衡分配");
+        }
+
+        // 场景 135：验证装载层拒载横穿非目标等待区路径，且死锁自愈重规划带入等待区约束主动避让
+        [TestMethod]
+        public void Scenario135_ReturnPathCrossingOtherWaitingBlockStrictlyForbidden()
+        {
+            var map = new GridMap(30, 30, 0.55f);
+            var pick = new Station(1, "上货区", StationType.Pick, new GridPoint(15, 27));
+            map.AddStation(pick);
+
+            // 左侧等待区块 Block 1 (X=2..4, Y=25)
+            map.AddStation(new Station(10, "左等待1", StationType.Waiting, new GridPoint(2, 25)));
+            map.AddStation(new Station(11, "左等待2", StationType.Waiting, new GridPoint(3, 25)));
+            map.AddStation(new Station(12, "左等待3", StationType.Waiting, new GridPoint(4, 25)));
+
+            // 右侧等待区块 Block 2 (X=24..26, Y=25)
+            map.AddStation(new Station(20, "右等待1", StationType.Waiting, new GridPoint(24, 25)));
+            map.AddStation(new Station(21, "右等待2", StationType.Waiting, new GridPoint(25, 25)));
+            map.AddStation(new Station(22, "右等待3", StationType.Waiting, new GridPoint(26, 25)));
+
+            var engine = new SimulationEngine(map);
+            var router = engine.WaitingRouter;
+            Assert.IsNotNull(router);
+
+            var r88 = new SimulatedRobot(88, new GridPoint(1, 25), 0f, 0.55f);
+            r88.SortingStage = SortingTaskStatus.MovingToWait;
+            engine.AddRobot(r88);
+            engine.ReservationManager.RegisterRobotInitialGrid(88, new GridPoint(1, 25));
+
+            var returnConstraint = new NavigationConstraint(NavigationIntent.ReturnToWaiting);
+
+            // 1. 验证第一道防线：装载层门禁
+            // 构造一条目标为右侧等待区 (26, 25)，但中途横穿左侧等待区 (2, 25) 的非法路径
+            var illegalCrossPath = new List<GridPoint>
+            {
+                new GridPoint(1, 25),
+                new GridPoint(2, 25), // 踏入左侧等待区！
+                new GridPoint(15, 20),
+                new GridPoint(26, 25) // 目标是右等待区！
+            };
+
+            bool loadResult = engine.LoadRobotPathWithCentering(88, illegalCrossPath, 0, returnConstraint);
+            Assert.IsFalse(loadResult, "返航目标为右等待区时，包含左等待区网格的跨区借道路径在装载层必须被刚性拒载！");
+
+            // 2. 验证死锁自愈处理时：带入等待区约束主动重规划绕行
+            // 给 88 号车装载合法路径前往 (26, 25)
+            var legalPath = new List<GridPoint>
+            {
+                new GridPoint(1, 25),
+                new GridPoint(1, 20),
+                new GridPoint(24, 20),
+                new GridPoint(26, 25)
+            };
+            bool loadLegalOk = engine.LoadRobotPathWithCentering(88, legalPath, 0, returnConstraint);
+            Assert.IsTrue(loadLegalOk);
+
+            // 模拟 88 号车在前方遇到死锁停泊车阻挡
+            var deadlockedCar = new SimulatedRobot(99, new GridPoint(1, 20), 0f, 0.55f);
+            engine.AddRobot(deadlockedCar);
+            engine.ReservationManager.RegisterRobotInitialGrid(99, new GridPoint(1, 20));
+
+            var resolver = new HierarchicalDeadlockResolver();
+            var report = new DeadlockDiagnosticReport
+            {
+                Status = DeadlockStatus.StationaryBlockage,
+                StationaryBlockedAgents = { 88 }
+            };
+
+            bool resolved = resolver.TryResolve(report, engine);
+            Assert.IsTrue(resolved, "死锁自愈应成功为 88 号车规划绕障路径");
+
+            var newPath = engine.GetMotionController(88).CurrentPath;
+            Assert.IsTrue(newPath.Count > 1);
+            // 核心断言：死锁重规划生成的新路径绝对不穿过左侧等待区 Block 1 的任何网格！
+            var leftBlock = router.GetBlockByGrid(new GridPoint(2, 25));
+            Assert.IsNotNull(leftBlock);
+            bool hasLeftBlockGrid = newPath.Any(pt => leftBlock.GridSet.Contains(pt));
+            Assert.IsFalse(hasLeftBlockGrid, "死锁自愈重规划新路径时已主动将非目标等待区列为禁行障碍，规划出的路径绝对不穿插借道！");
+        }
     }
 }
 

@@ -69,6 +69,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         SortingReturnNavigationDiagnostic GetReturnNavigationDiagnostic(int robotId);
         event Action<SortingNavigationRequest> NavigationRequested;
         GridPoint? GetPendingReturnTarget(int robotId);
+        int? GetAssignedReturnBlockId(int robotId);
         void ClearPendingReturn(int robotId);
         void MarkPlanningStarted(int robotId, long requestId);
         void ReportNavigationResult(int robotId, long requestId, bool success);
@@ -88,12 +89,13 @@ namespace WarehouseGridSimulation.Core.Tasks
         private readonly HashSet<int> _pendingReturnRobots = new HashSet<int>();
         private readonly Dictionary<int, long> _pendingNavigationRequestIds = new Dictionary<int, long>();
         private readonly Dictionary<int, GridPoint> _pendingReturnTargets = new Dictionary<int, GridPoint>();
+        private readonly Dictionary<int, int> _assignedReturnBlockIds = new Dictionary<int, int>();
         private readonly Dictionary<int, SortingReturnNavigationDiagnostic> _returnNavigationDiagnostics = new Dictionary<int, SortingReturnNavigationDiagnostic>();
         private readonly Dictionary<int, int> _navigationFailureCounts = new Dictionary<int, int>();
         private readonly Dictionary<int, double> _nextNavigationRetryWallClockTimes = new Dictionary<int, double>();
 
         public bool IsEnabled { get; private set; }
-        public bool AutoGenerateTasksEnabled { get; set; } = true;
+        public bool AutoGenerateTasksEnabled { get; set; } = false;
 
         public event Action<SortingNavigationRequest> NavigationRequested;
 
@@ -122,6 +124,7 @@ namespace WarehouseGridSimulation.Core.Tasks
                 _pendingReturnRobots.Clear();
                 _pendingNavigationRequestIds.Clear();
                 _pendingReturnTargets.Clear();
+                _assignedReturnBlockIds.Clear();
                 _returnNavigationDiagnostics.Clear();
                 _navigationFailureCounts.Clear();
                 _nextNavigationRetryWallClockTimes.Clear();
@@ -135,11 +138,19 @@ namespace WarehouseGridSimulation.Core.Tasks
             return _pendingReturnTargets.TryGetValue(robotId, out var target) ? target : null;
         }
 
+        public int? GetAssignedReturnBlockId(int robotId)
+        {
+            // 获取指定机器人当前返航阶段锁定的目标等待区块编号（若未锁定则返回 null）。
+            // robotId: 目标机器人全局唯一编号。
+            return _assignedReturnBlockIds.TryGetValue(robotId, out var blockId) ? blockId : null;
+        }
+
         public void ClearPendingReturn(int robotId)
         {
-            // 清理指定机器人的返航挂起标记、预留目标与诊断记录，防止跨任务状态泄漏。
+            // 清理指定机器人的返航挂起标记、预留目标、锁定目标区块与诊断记录，防止跨任务状态泄漏。
             _pendingReturnRobots.Remove(robotId);
             _pendingReturnTargets.Remove(robotId);
+            _assignedReturnBlockIds.Remove(robotId);
             _returnNavigationDiagnostics.Remove(robotId);
         }
 
@@ -198,6 +209,7 @@ namespace WarehouseGridSimulation.Core.Tasks
         {
             // Creates one deterministic pending sorting task when the queue is empty.
             // map: Current warehouse map; simulationTime: Current simulation clock.
+            if (!AutoGenerateTasksEnabled) return null;
             if (map == null || _taskManager.GetSnapshots().Any(task => task.Status == SortingTaskStatus.Pending)) return null;
             var pick = map.PickStations.FirstOrDefault();
             var drop = map.DropStations.OrderBy(station => station.Id).FirstOrDefault();
@@ -232,11 +244,18 @@ namespace WarehouseGridSimulation.Core.Tasks
 
                 if (robot.Controller.HasPath && !robot.Controller.IsPathCompleted) continue;
                 if (_pendingReturnRobots.Contains(robot.Id) || !CanRetryNavigation(robot.Id)) continue;
-                var target = router.FindBestWaitingGridForReturn(robot.ConfirmedGrid, occupied, _pendingReturnTargets.Values) ?? router.FindBestAvailableWaitingGrid(occupied);
+                int? lockedBlockId = _assignedReturnBlockIds.TryGetValue(robot.Id, out int bId) ? bId : null;
+                var target = router.FindBestWaitingGridForReturn(robot.ConfirmedGrid, occupied, _pendingReturnTargets.Values, lockedBlockId)
+                             ?? (lockedBlockId == null ? router.FindBestAvailableWaitingGrid(occupied) : null);
                 if (!target.HasValue)
                 {
                     RecordNoAvailableWaitingGrid(engine, robot.Id);
                     continue;
+                }
+                var assignedBlock = router.GetBlockByGrid(target.Value);
+                if (assignedBlock != null)
+                {
+                    _assignedReturnBlockIds[robot.Id] = assignedBlock.Id;
                 }
                 occupied.Add(target.Value);
                 _pendingReturnRobots.Add(robot.Id);
@@ -244,11 +263,18 @@ namespace WarehouseGridSimulation.Core.Tasks
                 long requestId = ++_nextNavigationRequestId;
                 _pendingNavigationRequestIds[robot.Id] = requestId;
                 RecordReturnNavigationQueued(engine, robot.Id, target.Value);
+
+                var forbiddenGrids = new HashSet<GridPoint>(router.OutboundCorridorGrids);
+                if (assignedBlock != null)
+                {
+                    forbiddenGrids.UnionWith(router.GetForbiddenGridsForBlock(assignedBlock.Id));
+                }
+
                 NavigationRequested?.Invoke(new SortingNavigationRequest(
                     requestId,
                     robot.Id,
                     target.Value,
-                    new NavigationConstraint(NavigationIntent.ReturnToWaiting, router.OutboundCorridorGrids),
+                    new NavigationConstraint(NavigationIntent.ReturnToWaiting, forbiddenGrids),
                     _navigationPlanner,
                     null));
             }

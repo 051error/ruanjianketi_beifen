@@ -72,9 +72,40 @@ namespace WarehouseGridSimulation.Skia.Rendering
         private GridMap _cachedMapForStationLabels;
         private int _cachedStationsCount = -1;
         private readonly Dictionary<int, string> _stationDisplayLabels = new Dictionary<int, string>();
+        private readonly Dictionary<int, Pose2D> _smoothRobotPoses = new Dictionary<int, Pose2D>();
         private readonly SKPath _arrowPath = new SKPath();
         private float _arrowBodyLength = -1f;
         private float _arrowBodyWidth = -1f;
+
+        public void ResetSmoothPoses()
+        {
+            _smoothRobotPoses.Clear();
+        }
+
+        private Pose2D GetSmoothPosition(RobotSnapshot r, float interpolationAlpha)
+        {
+            var rawTarget = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+            if (!_smoothRobotPoses.TryGetValue(r.Id, out var lastPose))
+            {
+                _smoothRobotPoses[r.Id] = rawTarget;
+                return rawTarget;
+            }
+
+            // 若发生地图切换、小车部署或瞬移重置 (突变距离 > 0.8m)，直接硬同步到位
+            float jumpDist = lastPose.DistanceTo(rawTarget);
+            if (jumpDist > 0.8f)
+            {
+                _smoothRobotPoses[r.Id] = rawTarget;
+                return rawTarget;
+            }
+
+            // 平滑消除阶跃与回拉抖动：
+            // 停稳时快速吸附至目标位置；行进中以 0.50 权重执行低通滤波，确保每一帧渲染连续不跳帧、不瞬移
+            float blend = (r.LinearVelocity <= 0.05f && Math.Abs(r.AngularVelocity) <= 0.05f) ? 0.85f : 0.50f;
+            var smooth = Pose2D.Lerp(lastPose, rawTarget, blend);
+            _smoothRobotPoses[r.Id] = smooth;
+            return smooth;
+        }
 
         public static SKTypeface YaHeiTypeface => _yaHeiTypeface ??= SKTypeface.FromFamilyName("Microsoft YaHei");
         public static SKTypeface YaHeiBoldTypeface => _yaHeiBoldTypeface ??= SKTypeface.FromFamilyName("Microsoft YaHei", SKFontStyle.Bold);
@@ -392,7 +423,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             {
                 var r = snapshot.Robots[i];
                 var t = multiTargets[i];
-                var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                var position = GetSmoothPosition(r, interpolationAlpha);
 
                 float rx = ox + (position.X / map.CellSizeMeters) * cellPixels;
                 float ry = oy + (position.Y / map.CellSizeMeters) * cellPixels;
@@ -418,7 +449,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
                 int targetIdx = Math.Clamp(r.CurrentTargetIndex, 0, r.CurrentPath.Count);
                 if (targetIdx >= r.CurrentPath.Count) continue; // 全部路径已走完
 
-                var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                var position = GetSmoothPosition(r, interpolationAlpha);
 
                 _plannedPathLine.Reset();
                 float startX = ox + (position.X / map.CellSizeMeters) * cellPixels;
@@ -463,7 +494,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             for (int i = 0; i < snapshot.Robots.Count; i++)
             {
                 var r = snapshot.Robots[i];
-                var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                var position = GetSmoothPosition(r, interpolationAlpha);
                 _bodyPaint.Color = RobotWarmYellowColor;
 
                 float centerPx = ox + (position.X / map.CellSizeMeters) * cellPixels;
@@ -514,7 +545,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             for (int i = 0; i < snapshot.Robots.Count; i++)
             {
                 var r = snapshot.Robots[i];
-                var position = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                var position = _smoothRobotPoses.TryGetValue(r.Id, out var sp) ? sp : GetSmoothPosition(r, interpolationAlpha);
                 float centerPx = ox + (position.X / map.CellSizeMeters) * cellPixels;
                 float centerPy = oy + (position.Y / map.CellSizeMeters) * cellPixels;
 
@@ -529,6 +560,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
         public void Dispose()
         {
             // 集中释放渲染器持有的所有预分配 Skia 原生画笔与路径资源。
+            _smoothRobotPoses.Clear();
             _floorPaint.Dispose();
             _gridPaint.Dispose();
             _borderPaint.Dispose();

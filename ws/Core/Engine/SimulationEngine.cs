@@ -39,7 +39,20 @@ namespace WarehouseGridSimulation.Core.Engine
         public RobotManager RobotManager { get; } = new RobotManager();
         public NavigationService NavigationService { get; } = new NavigationService();
         public ManualControlService ManualControlService { get; } = new ManualControlService();
+        private WaitingZonePathRouter _waitingRouter;
+        public WaitingZonePathRouter WaitingRouter
+        {
+            get
+            {
+                if (_waitingRouter == null && Map?.WaitingStations?.Any() == true && Map?.PickStations?.Any() == true)
+                {
+                    try { _waitingRouter = new WaitingZonePathRouter(Map); } catch { }
+                }
+                return _waitingRouter;
+            }
+        }
         private float _lastDeadlockCheckTime = 0f;
+        private double _lastSnapshotPublishSimTime = -999.0;
 
         private Thread _workerThread;
         private CancellationTokenSource _workerCts;
@@ -513,6 +526,7 @@ namespace WarehouseGridSimulation.Core.Engine
             _isDisposed = true;
             StopWorkerThread();
             _pauseEvent.Dispose();
+            _fileLogger.Dispose();
         }
 
         public void ProcessPendingCommands()
@@ -722,11 +736,22 @@ namespace WarehouseGridSimulation.Core.Engine
                 }
             }
 
-            // 步骤 9：更新仿真时间并发布权威快照
+            // 步骤 9：更新仿真时间并按需发布权威快照 (后台工作线程按 ~40Hz 节流发布以极大削减短命堆对象 GC 开销，单步及碰撞时全量发布)
             SimulationTime += dt;
             Tick++;
 
-            return PublishSnapshot();
+            bool shouldPublish = forceSingleStep ||
+                                 LatestSnapshot == null ||
+                                 newCollisions.Count > 0 ||
+                                 (SimulationTime - _lastSnapshotPublishSimTime) >= 0.025f;
+
+            if (shouldPublish)
+            {
+                _lastSnapshotPublishSimTime = SimulationTime;
+                return PublishSnapshot();
+            }
+
+            return LatestSnapshot;
         }
 
         public SimulationSnapshot PublishSnapshot()

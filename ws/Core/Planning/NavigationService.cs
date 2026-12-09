@@ -33,6 +33,25 @@ namespace WarehouseGridSimulation.Core.Planning
                                 (activeConstraint.IsForbidden(path[^1]) && (engine.Map?.WaitingStations == null || !engine.Map.WaitingStations.Any(s => s.Position == path[^1])));
                 if (violates) return false;
             }
+
+            // 等待区防跨区借道门禁：返航小车（ReturnToWaiting）若目标终点属于某个等待区块，严禁其路径包含任何非目标等待区块的网格
+            bool isReturnToWaitingFlow = constraint?.Intent == NavigationIntent.ReturnToWaiting;
+            if (isReturnToWaitingFlow)
+            {
+                var router = engine.WaitingRouter;
+                if (router != null && router.IsInWaitingZone(path[^1]))
+                {
+                    var targetBlock = router.GetBlockByGrid(path[^1]);
+                    if (targetBlock != null)
+                    {
+                        bool crossesOtherWaitingBlock = path.Any(pt => router.IsInWaitingZone(pt) && !targetBlock.GridSet.Contains(pt));
+                        if (crossesOtherWaitingBlock)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
             if (engine.RobotManager.IsManualOverrideActive(robotId) || engine.RobotManager.IsManualExitAwaitingConfirmation(robotId)) return false;
 
             engine.RobotManager.AdvanceRobotPathSessionVersion(robotId);
