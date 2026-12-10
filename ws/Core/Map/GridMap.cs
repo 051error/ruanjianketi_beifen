@@ -26,6 +26,7 @@ namespace WarehouseGridSimulation.Core.Map
         private bool _pickCorridorDirty = true;
         private readonly HashSet<GridPoint> _rackAdjacentGrids = new();
         private readonly Dictionary<GridPoint, GridPoint> _pickCorridorByGrid = new();
+        private readonly HashSet<GridPoint> _waitingStationGrids = new();
 
         public IReadOnlyCollection<GridPoint> Obstacles => _obstacles;
         public IReadOnlyCollection<Station> Stations => _stations.Values;
@@ -33,6 +34,11 @@ namespace WarehouseGridSimulation.Core.Map
         public IEnumerable<Station> PickStations => _stations.Values.Where(s => s.Type == StationType.Pick);
         public IEnumerable<Station> DropStations => _stations.Values.Where(s => s.Type == StationType.Drop);
         public IEnumerable<Station> WaitingStations => _stations.Values.Where(s => s.Type == StationType.Waiting);
+
+        public bool IsWaitingStation(GridPoint point)
+        {
+            return _waitingStationGrids.Contains(point);
+        }
 
         public GridMap(int width, int height, float cellSizeMeters = 0.55f)
         {
@@ -166,6 +172,10 @@ namespace WarehouseGridSimulation.Core.Map
         {
             if (station == null) throw new ArgumentNullException(nameof(station));
             _stations[station.Id] = station;
+            if (station.Type == StationType.Waiting)
+            {
+                _waitingStationGrids.Add(station.Position);
+            }
             _pickCorridorDirty = true;
         }
 

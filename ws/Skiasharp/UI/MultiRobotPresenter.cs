@@ -181,11 +181,46 @@ namespace WarehouseGridSimulation.Skia.UI
             var occupiedGrids = new HashSet<GridPoint>();
             var spawns = new List<RobotSpawn>();
 
+            Func<GridPoint, float> resolveHeading = pt =>
+            {
+                if (router != null)
+                {
+                    var path = router.GetPrecomputedPathToPick(pt);
+                    if (path != null && path.Count >= 2)
+                    {
+                        var next = path[1];
+                        int dx = next.X - pt.X;
+                        int dy = next.Y - pt.Y;
+                        if (dx != 0 || dy != 0)
+                        {
+                            return (float)Math.Atan2(dy, dx);
+                        }
+                    }
+                }
+                return 0f;
+            };
+
+            Func<GridPoint, GridPoint, int> getStepCount = (pt, pick) =>
+            {
+                if (router != null)
+                {
+                    var path = router.GetPrecomputedPathToPick(pt);
+                    if (path != null && path.Count > 0)
+                    {
+                        return path.Count;
+                    }
+                }
+                return pt.ManhattanDistance(pick);
+            };
+
             if (router != null && router.Blocks.Count > 0)
             {
-                // 多等待区块平衡部署：按区块轮流分配，每个区块内按距离其绑定上货口的距离排序
+                // 多等待区块平衡部署：按真实出站流水深度排序，优先紧凑填充各车道队首
                 var blockQueues = router.Blocks
-                    .Select(b => b.Grids.OrderBy(g => g.ManhattanDistance(b.PickGrid)).ToList())
+                    .Select(b => b.Grids
+                        .OrderBy(g => getStepCount(g, b.PickGrid))
+                        .ThenBy(g => g.ManhattanDistance(b.PickGrid))
+                        .ToList())
                     .ToList();
 
                 int maxBlockGrids = blockQueues.Max(q => q.Count);
@@ -198,7 +233,7 @@ namespace WarehouseGridSimulation.Skia.UI
                             var pt = blockQueues[b][round];
                             if (occupiedGrids.Add(pt))
                             {
-                                spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+                                spawns.Add(new RobotSpawn(spawns.Count + 1, pt, resolveHeading(pt)));
                             }
                         }
                     }
@@ -208,7 +243,8 @@ namespace WarehouseGridSimulation.Skia.UI
             {
                 var pickPos = router?.PickGrid ?? (map.PickStations.FirstOrDefault()?.Position ?? new GridPoint(0, 0));
                 var waitingStations = map.WaitingStations
-                    .OrderBy(s => s.Position.ManhattanDistance(pickPos))
+                    .OrderBy(s => getStepCount(s.Position, pickPos))
+                    .ThenBy(s => s.Position.ManhattanDistance(pickPos))
                     .ToList();
 
                 int waitDeployCount = Math.Min(count, waitingStations.Count);
@@ -216,7 +252,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 {
                     var pt = waitingStations[i].Position;
                     occupiedGrids.Add(pt);
-                    spawns.Add(new RobotSpawn(spawns.Count + 1, pt, 0f));
+                    spawns.Add(new RobotSpawn(spawns.Count + 1, pt, resolveHeading(pt)));
                 }
             }
 
@@ -257,10 +293,14 @@ namespace WarehouseGridSimulation.Skia.UI
                     {
                         // 一次性直接装配直达上货工位的完整预计算固定路径，初始授权为 0 (由底层移动闭塞自然排队推进)
                         var fixedPath = router.GetPrecomputedPathToPick(r.ConfirmedGrid);
-                        _app.Engine.LoadRobotPathWithCentering(r.Id, fixedPath, initialAuthorizedIndex: 0);
+                        _app.Engine.LoadRobotPathWithCentering(r.Id, fixedPath, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
                     }
                 }
+                _app.PauseNavigation();
             }
+
+            IsMultiNavigating = false;
+            IsNavigatingPaused = true;
 
             GenerateSortingTargets();
             PublishStatus($"分拣机群: {spawns.Count}台 | 等待区就绪: {spawns.Count(s => router?.IsInWaitingZone(s.Grid) == true)}台 (就绪待命)", UiStatusTone.Success);
@@ -1140,9 +1180,26 @@ namespace WarehouseGridSimulation.Skia.UI
                             target = task.PickPosition;
                         }
                     }
-                    else if (_sortingNavigatingToWaitingTargets.TryGetValue(r.Id, out var waitGrid))
+                    else if (r.SortingStage == SortingTaskStatus.MovingToWait)
                     {
-                        target = waitGrid;
+                        // 返航小车：优先从协调器中获取锁定的在途返航车位，次选快照预留目标或整段返航路径终点
+                        var coordinatorTarget = _app.Engine?.SortingCoordinator?.GetPendingReturnTarget(r.Id);
+                        if (coordinatorTarget.HasValue)
+                        {
+                            target = coordinatorTarget.Value;
+                        }
+                        else if (r.PendingReturnTarget.HasValue)
+                        {
+                            target = r.PendingReturnTarget.Value;
+                        }
+                        else if (r.CurrentPath != null && r.CurrentPath.Count > 0)
+                        {
+                            target = r.CurrentPath[^1];
+                        }
+                        else if (router != null)
+                        {
+                            target = router.EntryGrid;
+                        }
                     }
                     else if (r.IsWaitingForTask)
                     {

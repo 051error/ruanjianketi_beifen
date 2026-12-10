@@ -41,10 +41,12 @@ namespace WarehouseGridSimulation.Core.Planning
             double suboptimality = 1.0,
             Func<GridPoint, bool> isDynamicBlocked = null,
             bool applyRackProximityPenalty = true,
-            int? preferredParityY = null)
+            int? preferredParityY = null,
+            int? preferredParityX = null,
+            bool enableDirectionalParityFlow = false)
         {
             // 执行带保守连续时间区间检验与动态障碍过滤的时空 A* 搜索。
-            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托; applyRackProximityPenalty: 是否施加靠近货架通道的静态地形成本惩罚; preferredParityY: 可选的目标车道行数奇偶偏好。
+            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托; applyRackProximityPenalty: 是否施加靠近货架通道的静态地形成本惩罚; preferredParityY: 可选的目标车道行数奇偶偏好; preferredParityX: 可选的目标车道列数奇偶偏好; enableDirectionalParityFlow: 是否启用基于瞬时移动动向矢量的车道奇偶分流机制。
             if (start == target)
             {
                 var p = new List<GridPoint> { start };
@@ -157,10 +159,52 @@ namespace WarehouseGridSimulation.Core.Planning
                             stepCost += map.GetPickCorridorPenalty(nextPt, start, target);
                         }
 
-                        // 来源上货口奇偶车道软偏好 (仅在长途巡航时生效，距离终点 <= 1 格豁免以保证顺畅进站卸货)
+                        // 基于动作方向刚性防逆行 + 目标矢量宏观变道引力的自适应奇偶车道分流机制 (等待区受控排队港湾内部绝对免检，距离终点 <= 1 格豁免)
+                        bool isInWaitingZone = map != null && (map.IsWaitingStation(nextPt) || map.IsWaitingStation(currPt));
+                        if (enableDirectionalParityFlow && !isInWaitingZone && d > 0 && nextPt != target && nextPt.ManhattanDistance(target) > 1)
+                        {
+                            int actionDx = outDir.X;
+                            int actionDy = outDir.Y;
+                            int totalDx = target.X - current.X;
+                            int totalDy = target.Y - current.Y;
+
+                            // 1. 微观动作方向刚性防逆行 (绝对消灭在错误车道对向行驶，违规重罚 +8.0)
+                            if (actionDx > 0 && Math.Abs(ny % 2) != 0) stepCost += 8.0; // 东行严禁走奇数行
+                            else if (actionDx < 0 && Math.Abs(ny % 2) != 1) stepCost += 8.0; // 西行严禁走偶数行
+                            else if (actionDy > 0 && Math.Abs(nx % 2) != 0) stepCost += 8.0; // 南下严禁走奇数列
+                            else if (actionDy < 0 && Math.Abs(nx % 2) != 1) stepCost += 8.0; // 北上严禁走偶数列
+
+                            // 2. 宏观目标变道归位引力 (促使非合规车道小车尽快做正交横切，尽早汇入合法巡航车道)
+                            if (totalDx >= 2 && Math.Abs(current.Y % 2) != 0 && actionDy != 0 && Math.Abs(ny % 2) == 0)
+                            {
+                                stepCost -= 0.3;
+                            }
+                            else if (totalDx <= -2 && Math.Abs(current.Y % 2) != 1 && actionDy != 0 && Math.Abs(ny % 2) == 1)
+                            {
+                                stepCost -= 0.3;
+                            }
+                            else if (totalDy >= 2 && Math.Abs(current.X % 2) != 0 && actionDx != 0 && Math.Abs(nx % 2) == 0)
+                            {
+                                stepCost -= 0.3;
+                            }
+                            else if (totalDy <= -2 && Math.Abs(current.X % 2) != 1 && actionDx != 0 && Math.Abs(nx % 2) == 1)
+                            {
+                                stepCost -= 0.3;
+                            }
+                        }
+
+                        // 兼容显式指定的目标车道偏好 (若显式指定，赋予最高优先级的定制偏好)
                         if (preferredParityY.HasValue && nextPt != target && nextPt.ManhattanDistance(target) > 1)
                         {
                             if (Math.Abs(nextPt.Y % 2) != preferredParityY.Value)
+                            {
+                                stepCost += 0.50;
+                            }
+                        }
+
+                        if (preferredParityX.HasValue && nextPt != target && nextPt.ManhattanDistance(target) > 1)
+                        {
+                            if (Math.Abs(nextPt.X % 2) != preferredParityX.Value)
                             {
                                 stepCost += 0.50;
                             }

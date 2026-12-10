@@ -72,39 +72,60 @@ namespace WarehouseGridSimulation.Skia.Rendering
         private GridMap _cachedMapForStationLabels;
         private int _cachedStationsCount = -1;
         private readonly Dictionary<int, string> _stationDisplayLabels = new Dictionary<int, string>();
-        private readonly Dictionary<int, Pose2D> _smoothRobotPoses = new Dictionary<int, Pose2D>();
+        private readonly Dictionary<int, Pose2D> _lastRobotSmoothPoses = new Dictionary<int, Pose2D>();
+        private readonly Dictionary<int, Pose2D> _frameRobotPoses = new Dictionary<int, Pose2D>();
         private readonly SKPath _arrowPath = new SKPath();
         private float _arrowBodyLength = -1f;
         private float _arrowBodyWidth = -1f;
 
         public void ResetSmoothPoses()
         {
-            _smoothRobotPoses.Clear();
+            _lastRobotSmoothPoses.Clear();
+            _frameRobotPoses.Clear();
         }
 
-        private Pose2D GetSmoothPosition(RobotSnapshot r, float interpolationAlpha)
+        private void PrepareFrameSmoothPoses(SimulationSnapshot snapshot, float interpolationAlpha)
         {
-            var rawTarget = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
-            if (!_smoothRobotPoses.TryGetValue(r.Id, out var lastPose))
-            {
-                _smoothRobotPoses[r.Id] = rawTarget;
-                return rawTarget;
-            }
+            // 单帧有且仅执行一次机群平滑低通滤波与位姿推算，彻底杜绝多图层同帧内重复迭代撕裂与回拉闪烁。
+            _frameRobotPoses.Clear();
+            if (snapshot?.Robots == null) return;
 
-            // 若发生地图切换、小车部署或瞬移重置 (突变距离 > 0.8m)，直接硬同步到位
-            float jumpDist = lastPose.DistanceTo(rawTarget);
-            if (jumpDist > 0.8f)
+            for (int i = 0; i < snapshot.Robots.Count; i++)
             {
-                _smoothRobotPoses[r.Id] = rawTarget;
-                return rawTarget;
-            }
+                var r = snapshot.Robots[i];
+                var rawTarget = Pose2D.Lerp(r.PreviousPosition, r.Position, interpolationAlpha);
+                if (!_lastRobotSmoothPoses.TryGetValue(r.Id, out var lastPose))
+                {
+                    _lastRobotSmoothPoses[r.Id] = rawTarget;
+                    _frameRobotPoses[r.Id] = rawTarget;
+                    continue;
+                }
 
-            // 平滑消除阶跃与回拉抖动：
-            // 停稳时快速吸附至目标位置；行进中以 0.50 权重执行低通滤波，确保每一帧渲染连续不跳帧、不瞬移
-            float blend = (r.LinearVelocity <= 0.05f && Math.Abs(r.AngularVelocity) <= 0.05f) ? 0.85f : 0.50f;
-            var smooth = Pose2D.Lerp(lastPose, rawTarget, blend);
-            _smoothRobotPoses[r.Id] = smooth;
-            return smooth;
+                // 若发生地图切换、小车部署或瞬移重置 (突变距离 > 0.8m)，直接硬同步到位
+                float jumpDist = lastPose.DistanceTo(rawTarget);
+                if (jumpDist > 0.8f)
+                {
+                    _lastRobotSmoothPoses[r.Id] = rawTarget;
+                    _frameRobotPoses[r.Id] = rawTarget;
+                    continue;
+                }
+
+                // 平滑消除阶跃与回拉抖动：
+                // 停稳时快速吸附至目标位置；行进中以 0.50 权重执行低通滤波，确保每一帧渲染连续不跳帧、不瞬移
+                float blend = (r.LinearVelocity <= 0.05f && Math.Abs(r.AngularVelocity) <= 0.05f) ? 0.85f : 0.50f;
+                var smooth = Pose2D.Lerp(lastPose, rawTarget, blend);
+                _lastRobotSmoothPoses[r.Id] = smooth;
+                _frameRobotPoses[r.Id] = smooth;
+            }
+        }
+
+        private Pose2D GetFrameRobotPose(RobotSnapshot r)
+        {
+            if (r != null && _frameRobotPoses.TryGetValue(r.Id, out var pose))
+            {
+                return pose;
+            }
+            return r?.Position ?? default;
         }
 
         public static SKTypeface YaHeiTypeface => _yaHeiTypeface ??= SKTypeface.FromFamilyName("Microsoft YaHei");
@@ -149,6 +170,9 @@ namespace WarehouseGridSimulation.Skia.Rendering
             canvas.Clear(new SKColor(245, 247, 250));
 
             if (map == null) return;
+
+            // 1.1 单帧机群平滑位姿统一推算与缓存 (确保全图层位姿绝对一致，杜绝同帧超前迭代撕裂)
+            PrepareFrameSmoothPoses(snapshot, interpolationAlpha);
 
             float cellPixels = baseCellPixels * scale;
             float gridWidth = map.Width * cellPixels;
@@ -423,7 +447,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             {
                 var r = snapshot.Robots[i];
                 var t = multiTargets[i];
-                var position = GetSmoothPosition(r, interpolationAlpha);
+                var position = GetFrameRobotPose(r);
 
                 float rx = ox + (position.X / map.CellSizeMeters) * cellPixels;
                 float ry = oy + (position.Y / map.CellSizeMeters) * cellPixels;
@@ -449,7 +473,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
                 int targetIdx = Math.Clamp(r.CurrentTargetIndex, 0, r.CurrentPath.Count);
                 if (targetIdx >= r.CurrentPath.Count) continue; // 全部路径已走完
 
-                var position = GetSmoothPosition(r, interpolationAlpha);
+                var position = GetFrameRobotPose(r);
 
                 _plannedPathLine.Reset();
                 float startX = ox + (position.X / map.CellSizeMeters) * cellPixels;
@@ -494,7 +518,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             for (int i = 0; i < snapshot.Robots.Count; i++)
             {
                 var r = snapshot.Robots[i];
-                var position = GetSmoothPosition(r, interpolationAlpha);
+                var position = GetFrameRobotPose(r);
                 _bodyPaint.Color = RobotWarmYellowColor;
 
                 float centerPx = ox + (position.X / map.CellSizeMeters) * cellPixels;
@@ -545,7 +569,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
             for (int i = 0; i < snapshot.Robots.Count; i++)
             {
                 var r = snapshot.Robots[i];
-                var position = _smoothRobotPoses.TryGetValue(r.Id, out var sp) ? sp : GetSmoothPosition(r, interpolationAlpha);
+                var position = GetFrameRobotPose(r);
                 float centerPx = ox + (position.X / map.CellSizeMeters) * cellPixels;
                 float centerPy = oy + (position.Y / map.CellSizeMeters) * cellPixels;
 
@@ -560,7 +584,8 @@ namespace WarehouseGridSimulation.Skia.Rendering
         public void Dispose()
         {
             // 集中释放渲染器持有的所有预分配 Skia 原生画笔与路径资源。
-            _smoothRobotPoses.Clear();
+            _lastRobotSmoothPoses.Clear();
+            _frameRobotPoses.Clear();
             _floorPaint.Dispose();
             _gridPaint.Dispose();
             _borderPaint.Dispose();
@@ -812,18 +837,51 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     }
                     else if (robot != null && snapshot?.Robots != null)
                     {
-                        int rIdx = -1;
-                        for (int i = 0; i < snapshot.Robots.Count; i++)
+                        if (mode == SimulationMode.Sorting)
                         {
-                            if (snapshot.Robots[i].Id == robot.Id) { rIdx = i; break; }
+                            if (robot.SortingStage == WarehouseGridSimulation.Core.Tasks.SortingTaskStatus.MovingToWait)
+                            {
+                                var dest = (robot.CurrentPath != null && robot.CurrentPath.Count > 0)
+                                    ? robot.CurrentPath[^1]
+                                    : robot.PendingReturnTarget;
+                                targetStr = dest.HasValue ? $"返航({dest.Value.X}, {dest.Value.Y})" : "返航中";
+                            }
+                            else if (robot.IsWaitingForTask)
+                            {
+                                targetStr = $"等待位({robot.GridPosition.X}, {robot.GridPosition.Y})";
+                            }
+                            else if (robot.CurrentPath != null && robot.CurrentPath.Count > 0)
+                            {
+                                var dest = robot.CurrentPath[^1];
+                                if (robot.HasCargo || robot.SortingStage == WarehouseGridSimulation.Core.Tasks.SortingTaskStatus.MovingToDrop || robot.SortingStage == WarehouseGridSimulation.Core.Tasks.SortingTaskStatus.Unloading)
+                                {
+                                    targetStr = $"卸货({dest.X}, {dest.Y})";
+                                }
+                                else
+                                {
+                                    targetStr = $"上货({dest.X}, {dest.Y})";
+                                }
+                            }
+                            else if (robot.TargetGrid.HasValue)
+                            {
+                                targetStr = $"({robot.TargetGrid.Value.X}, {robot.TargetGrid.Value.Y})";
+                            }
                         }
-                        if (rIdx >= 0 && rIdx < multiTargets.Count)
+                        else
                         {
-                            targetStr = $"({multiTargets[rIdx].X}, {multiTargets[rIdx].Y})";
-                        }
-                        else if (robot.TargetGrid.HasValue)
-                        {
-                            targetStr = $"({robot.TargetGrid.Value.X}, {robot.TargetGrid.Value.Y})";
+                            int rIdx = -1;
+                            for (int i = 0; i < snapshot.Robots.Count; i++)
+                            {
+                                if (snapshot.Robots[i].Id == robot.Id) { rIdx = i; break; }
+                            }
+                            if (rIdx >= 0 && rIdx < multiTargets.Count)
+                            {
+                                targetStr = $"({multiTargets[rIdx].X}, {multiTargets[rIdx].Y})";
+                            }
+                            else if (robot.TargetGrid.HasValue)
+                            {
+                                targetStr = $"({robot.TargetGrid.Value.X}, {robot.TargetGrid.Value.Y})";
+                            }
                         }
                     }
 

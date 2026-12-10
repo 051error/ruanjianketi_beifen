@@ -167,17 +167,17 @@ namespace WarehouseGridSimulation.Core.Traffic
 
                 foreach (var pt in block.Grids)
                 {
-                    // 阶段 1：严格在所属等待区块网格内部流转，优先遵循平行独立车道导流规则
-                    var result = astar.PlanPath(map, pt, pickPos, p => !block.GridSet.Contains(p) && p != pickPos, waitingZoneFlowCost);
+                    // 阶段 1：严格在所属等待区块网格内部流转，优先遵循平行独立车道导流规则 (完全解除外部奇偶车道分流限制)
+                    var result = astar.PlanPath(map, pt, pickPos, p => !block.GridSet.Contains(p) && p != pickPos, waitingZoneFlowCost, applyRackProximityPenalty: false, preferredParityY: null, preferredParityX: null, enableDirectionalParityFlow: false);
                     if (!result.Success || result.Path == null || result.Path.Count == 0)
                     {
                         // 阶段 2：退化至全图等待区网格内部流转
-                        result = astar.PlanPath(map, pt, pickPos, p => !_waitingGrids.Contains(p) && p != pickPos);
+                        result = astar.PlanPath(map, pt, pickPos, p => !_waitingGrids.Contains(p) && p != pickPos, null, applyRackProximityPenalty: false, preferredParityY: null, preferredParityX: null, enableDirectionalParityFlow: false);
                     }
                     if (!result.Success || result.Path == null || result.Path.Count == 0)
                     {
                         // 阶段 3：允许通过外部普通通行道路到达该上货口
-                        result = astar.PlanPath(map, pt, pickPos);
+                        result = astar.PlanPath(map, pt, pickPos, null, null, applyRackProximityPenalty: false, preferredParityY: null, preferredParityX: null, enableDirectionalParityFlow: false);
                     }
 
                     if (result.Success && result.Path != null && result.Path.Count > 0)
@@ -295,7 +295,7 @@ namespace WarehouseGridSimulation.Core.Traffic
 
         public GridPoint? FindBestWaitingGridForReturn(GridPoint? robotGrid, IEnumerable<GridPoint> occupiedOrReservedGrids)
         {
-            // 兼容性重载：根据就近原则与等待区块负荷选择目标等待区块，并在区块内按远离上货口就远原则选择具体排队栅格。
+            // 兼容性重载：根据在途目标数最少原则与等待区块负荷选择目标等待区块，并在区块内按远离上货口就远原则选择具体排队栅格。
             // robotGrid: 小车当前所在栅格（可选）；occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合。
             return FindBestWaitingGridForReturn(robotGrid, occupiedOrReservedGrids, null);
         }
@@ -328,7 +328,7 @@ namespace WarehouseGridSimulation.Core.Traffic
             IEnumerable<GridPoint> pendingReturnTargets,
             int? lockedBlockId = null)
         {
-            // 根据连续物理区块划分、目标区块永久锁定、1/3 返航目标极差动态削峰平抑及就近原则择优选择目标排队栅格。
+            // 根据连续物理区块划分、目标区块永久锁定、总承载小车数 (TotalRobots) 最少及车道多轨均衡择优选择目标排队栅格。
             // robotGrid: 小车当前所在栅格（可选）; occupiedOrReservedGrids: 已被物理占有或预约锁定的栅格集合; pendingReturnTargets: 当前已分配给在途返航车的目标栅格集合; lockedBlockId: 可选的已永久锁定目标区块编号。
             var occupiedSet = occupiedOrReservedGrids != null
                 ? new HashSet<GridPoint>(occupiedOrReservedGrids)
@@ -340,7 +340,10 @@ namespace WarehouseGridSimulation.Core.Traffic
 
             if (_blocks.Count == 0) return null;
 
-            // 1. 若小车已锁定目标区块，严格仅在该指定区块内部选位，坚决禁止跨区块重分配与 1/3 平抑
+            var combinedOccupied = new HashSet<GridPoint>(occupiedSet);
+            combinedOccupied.UnionWith(pendingSet);
+
+            // 1. 若小车已锁定目标区块，严格仅在该指定区块内部选位，坚决禁止跨区块重分配
             if (lockedBlockId.HasValue)
             {
                 var lockedBlock = _blocks.FirstOrDefault(b => b.Id == lockedBlockId.Value);
@@ -349,23 +352,25 @@ namespace WarehouseGridSimulation.Core.Traffic
                     var freeInLocked = lockedBlock.Grids.Where(g => !occupiedSet.Contains(g)).ToList();
                     if (freeInLocked.Count > 0)
                     {
-                        return PickFarthestGridFromPick(freeInLocked, lockedBlock);
+                        return PickFarthestGridFromPick(freeInLocked, lockedBlock, combinedOccupied);
                     }
                 }
                 return null;
             }
 
-            // 2. 统计各连续区块的空闲车位 (未被物理占用且未被设置为返航目标点) 与已设返航目标数
+            // 2. 统计各连续区块的空闲车位与总小车数 (TotalRobots = 物理驻留车数 + 在途目标数)
             var blockStats = _blocks.Select(b =>
             {
                 var freeGrids = b.Grids.Where(g => !occupiedSet.Contains(g)).ToList();
                 int targetCount = b.Grids.Count(g => pendingSet.Contains(g));
+                int residentCount = b.Grids.Count(g => occupiedSet.Contains(g) && !pendingSet.Contains(g));
+                int totalRobots = residentCount + targetCount;
                 return new
                 {
                     Block = b,
                     FreeGrids = freeGrids,
                     FreeCount = freeGrids.Count,
-                    TargetCount = targetCount
+                    TotalRobots = totalRobots
                 };
             }).ToList();
 
@@ -375,74 +380,95 @@ namespace WarehouseGridSimulation.Core.Traffic
             // 若仅有一个区块有空位，直接选用该区块
             if (blocksWithFree.Count == 1)
             {
-                return PickFarthestGridFromPick(blocksWithFree[0].FreeGrids, blocksWithFree[0].Block);
+                return PickFarthestGridFromPick(blocksWithFree[0].FreeGrids, blocksWithFree[0].Block, combinedOccupied);
             }
 
-            // 2. 检查是否所有区块均有空位
-            bool allBlocksHaveFree = blocksWithFree.Count == _blocks.Count;
-            WaitingZoneBlock selectedBlock = null;
+            // 3. 【机制 B】：直接根据总承载小车数 (TotalRobots) 最少进行选区；
+            //    平局时优先选空闲车位 (FreeCount) 最多的区块；保底按区块 Id 升序。
+            var chosenStat = blocksWithFree
+                .OrderBy(bs => bs.TotalRobots)
+                .ThenByDescending(bs => bs.FreeCount)
+                .ThenBy(bs => bs.Block.Id)
+                .First();
 
-            if (allBlocksHaveFree)
-            {
-                // 检查不同区块间已被小车设置为返航目标点的数量极差
-                int maxTarget = blockStats.Max(bs => bs.TargetCount);
-                int minTarget = blockStats.Min(bs => bs.TargetCount);
-                int targetDiff = maxTarget - minTarget;
-
-                // 判断差额是否大于任意区块总栅格数的 1/3 (严格按照区块总栅格数 1/3 门限判定)
-                bool isImbalanced = false;
-                foreach (var bs in blockStats)
-                {
-                    if (targetDiff > (bs.Block.TotalCount / 3.0))
-                    {
-                        isImbalanced = true;
-                        break;
-                    }
-                }
-
-                if (isImbalanced)
-                {
-                    // 触发负荷失衡削峰平谷：选择空闲等待栅格最多的区块
-                    var bestFreeStat = blocksWithFree
-                        .OrderByDescending(bs => bs.FreeCount)
-                        .ThenBy(bs => bs.TargetCount)
-                        .First();
-                    selectedBlock = bestFreeStat.Block;
-                }
-            }
-
-            // 3. 未触发失衡平抑（或部分区块满员但仍有多个区块可选）：遵循就近原则
-            if (selectedBlock == null)
-            {
-                if (robotGrid.HasValue)
-                {
-                    var rPos = robotGrid.Value;
-                    // 以小车当前位置到区块候选空闲网格的最小曼哈顿距离作为就近判据
-                    selectedBlock = blocksWithFree
-                        .OrderBy(bs => bs.FreeGrids.Min(g => g.ManhattanDistance(rPos)))
-                        .ThenByDescending(bs => bs.FreeCount)
-                        .First().Block;
-                }
-                else
-                {
-                    selectedBlock = blocksWithFree
-                        .OrderByDescending(bs => bs.FreeCount)
-                        .First().Block;
-                }
-            }
-
-            var chosenStat = blocksWithFree.First(bs => bs.Block == selectedBlock);
-            return PickFarthestGridFromPick(chosenStat.FreeGrids, chosenStat.Block);
+            return PickFarthestGridFromPick(chosenStat.FreeGrids, chosenStat.Block, combinedOccupied);
         }
 
-        private GridPoint? PickFarthestGridFromPick(List<GridPoint> candidates, WaitingZoneBlock block)
+        private GridPoint? PickFarthestGridFromPick(
+            List<GridPoint> candidates,
+            WaitingZoneBlock block,
+            HashSet<GridPoint> occupiedAndPendingSet = null)
         {
-            // 在候选网格中按就远原则（距所属区块绑定的上货工位曼哈顿距离最大）选择队尾排队格。
-            // candidates: 候选网格列表; block: 所属的连续等待区块。
+            // 在候选网格中按多轨车道负荷均衡与就远排队原则选择最佳排队格。
+            // candidates: 候选空闲网格列表; block: 所属连续物理等待区块; occupiedAndPendingSet: 已被物理占有或已被设为返航目标点的网格集合。
             if (candidates == null || candidates.Count == 0) return null;
 
             var pickGrid = block?.PickGrid ?? _pickGrid;
             bool isEastOfPick = block != null ? (block.AverageX > pickGrid.X) : false;
+
+            if (block != null && block.Grids.Count > 1)
+            {
+                // 1. 自动感知等待区块主轴形态 (与预计算平行出站导流模型同构)
+                int minX = block.Grids.Min(g => g.X);
+                int maxX = block.Grids.Max(g => g.X);
+                int minY = block.Grids.Min(g => g.Y);
+                int maxY = block.Grids.Max(g => g.Y);
+                int spanX = maxX - minX + 1;
+                int spanY = maxY - minY + 1;
+                bool isHorizontal = spanX >= spanY;
+
+                // 2. 车道维度投影：横向形态按 Y 坐标划分水平车道，纵向形态按 X 坐标划分垂直车道
+                Func<GridPoint, int> laneSelector = isHorizontal ? (pt => pt.Y) : (pt => pt.X);
+
+                // 3. 统计各车道当前负荷 (已驻留小车 + 在途目标预定) 与可用空位
+                var laneGroups = block.Grids.GroupBy(laneSelector).ToList();
+                var activeLanes = laneGroups.Select(group =>
+                {
+                    var laneCandidates = candidates.Where(c => laneSelector(c) == group.Key).ToList();
+                    int activeCount = occupiedAndPendingSet != null
+                        ? group.Count(pt => occupiedAndPendingSet.Contains(pt))
+                        : (group.Count() - laneCandidates.Count);
+                    return new
+                    {
+                        LaneKey = group.Key,
+                        Candidates = laneCandidates,
+                        ActiveCount = activeCount,
+                        FreeCount = laneCandidates.Count
+                    };
+                }).Where(l => l.Candidates.Count > 0).ToList();
+
+                if (activeLanes.Count > 0)
+                {
+                    // 第一层仲裁：优先选择小车最少 (ActiveCount 最小) 的车道，车数相同时选择空闲车位数最多 (FreeCount 最大) 的车道
+                    var bestLane = activeLanes
+                        .OrderBy(l => l.ActiveCount)
+                        .ThenByDescending(l => l.FreeCount)
+                        .ThenBy(l =>
+                        {
+                            // 确定性保底：横向按车道 Y 距离上货口 Y 绝对差排序，纵向按 X 距离上货口 X 绝对差排序
+                            return isHorizontal ? Math.Abs(l.LaneKey - pickGrid.Y) : Math.Abs(l.LaneKey - pickGrid.X);
+                        })
+                        .First();
+
+                    // 第二层仲裁：在选定的最优平行车道内，按距离上货口最远端就远选位 (FIFO)
+                    if (isEastOfPick)
+                    {
+                        return bestLane.Candidates
+                            .OrderByDescending(g => g.ManhattanDistance(pickGrid))
+                            .ThenByDescending(g => g.X)
+                            .ThenByDescending(g => g.Y)
+                            .Cast<GridPoint?>()
+                            .FirstOrDefault();
+                    }
+
+                    return bestLane.Candidates
+                        .OrderByDescending(g => g.ManhattanDistance(pickGrid))
+                        .ThenBy(g => g.X)
+                        .ThenByDescending(g => g.Y)
+                        .Cast<GridPoint?>()
+                        .FirstOrDefault();
+                }
+            }
 
             if (isEastOfPick)
             {

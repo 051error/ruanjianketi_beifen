@@ -153,7 +153,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 // 单车侧向自主动态绕障：直接使用轻量极速单智能体 A* 算法求解，耗时 < 0.3ms
                 if (engine.PathPlanner != null)
                 {
-                    var singleResult = engine.PathPlanner.PlanPath(engine.Map, r.ConfirmedGrid, goal, pt => pt != goal && blockedByOthers.Contains(pt));
+                    var singleResult = engine.PathPlanner.PlanPath(engine.Map, r.ConfirmedGrid, goal, pt => pt != goal && blockedByOthers.Contains(pt), null, false, null, null, true);
                     if (singleResult.Success && singleResult.Path?.Count > 1)
                     {
                         path = singleResult.Path;
@@ -261,7 +261,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                             blockedByOthers.Add(victimMc.CurrentPath[victimMc.AuthorizedIndex + 1]);
                         }
 
-                        var singleResult = engine.PathPlanner.PlanPath(engine.Map, victimRobot.ConfirmedGrid, target, pt => pt != target && blockedByOthers.Contains(pt));
+                        var singleResult = engine.PathPlanner.PlanPath(engine.Map, victimRobot.ConfirmedGrid, target, pt => pt != target && blockedByOthers.Contains(pt), null, false, null, null, true);
                         if (singleResult.Success && singleResult.Path != null && singleResult.Path.Count > 1)
                         {
                             engine.LoadRobotPathWithCentering(victimId, singleResult.Path, 0, victimConstraint);
@@ -315,7 +315,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                         }
                     }
 
-                    var queueBypassResult = engine.PathPlanner?.PlanPath(engine.Map, qr.ConfirmedGrid, qTarget, pt => pt != qTarget && blockedByOthers.Contains(pt));
+                    var queueBypassResult = engine.PathPlanner?.PlanPath(engine.Map, qr.ConfirmedGrid, qTarget, pt => pt != qTarget && blockedByOthers.Contains(pt), null, false, null, null, true);
                     if (queueBypassResult != null && queueBypassResult.Success && queueBypassResult.Path != null && queueBypassResult.Path.Count > 1)
                     {
                         engine.LoadRobotPathWithCentering(queueRobotId, queueBypassResult.Path, 0, qConstraint);
@@ -390,6 +390,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                     TimeoutMilliseconds = 1500,
                     WhcaWindowK = 18,
                     EcbsSuboptimality = 1.30,
+                    EnableDirectionalParityFlow = true,
                     IsDynamicBlocked = pt => dynamicObstaclesForMa.Contains(pt)
                 };
 
@@ -419,6 +420,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 TimeoutMilliseconds = 1500,
                 WhcaWindowK = 18,
                 EcbsSuboptimality = 1.30,
+                EnableDirectionalParityFlow = true,
                 IsDynamicBlocked = pt => dynamicObstaclesForMa.Contains(pt)
             });
 
@@ -513,6 +515,7 @@ namespace WarehouseGridSimulation.Core.Traffic
                 TimeoutMilliseconds = engine.Config.GlobalReplanningTimeoutMs,
                 WhcaWindowK = 18,
                 EcbsSuboptimality = 1.30,
+                EnableDirectionalParityFlow = true,
                 IsDynamicBlocked = pt => parkedObstacles.Contains(pt)
             };
 

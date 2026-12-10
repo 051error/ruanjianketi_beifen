@@ -114,6 +114,17 @@ namespace WarehouseGridSimulation.Skia.Http
                     }
                     return $"{task.PickStationName ?? "上货"}({task.PickPosition.X},{task.PickPosition.Y})";
                 }
+                if (r.SortingStage == SortingTaskStatus.MovingToWait)
+                {
+                    var dest = (r.CurrentPath != null && r.CurrentPath.Count > 0)
+                        ? r.CurrentPath[^1]
+                        : r.PendingReturnTarget;
+                    if (dest.HasValue)
+                    {
+                        return $"返航({dest.Value.X},{dest.Value.Y})";
+                    }
+                    return "返航中";
+                }
             }
 
             if (r.TargetGrid.HasValue)

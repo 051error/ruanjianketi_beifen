@@ -75,11 +75,17 @@ namespace WarehouseGridSimulation.Core.Planning
         public double EcbsSuboptimality { get; set; } = 1.30;
         public Func<GridPoint, bool> IsDynamicBlocked { get; set; }
         public bool ApplyRackProximityPenalty { get; set; } = true;
+        public bool EnableDirectionalParityFlow { get; set; } = true;
 
         /// <summary>
         /// 可选的目标车道行数奇偶偏好 (0: 偏好偶数行, 1: 偏好奇数行, null: 无偏好)。
         /// </summary>
         public int? PreferredParityY { get; set; } = null;
+
+        /// <summary>
+        /// 可选的目标车道列数奇偶偏好 (0: 偏好偶数列, 1: 偏好奇数列, null: 无偏好)。
+        /// </summary>
+        public int? PreferredParityX { get; set; } = null;
     }
 
     /// <summary>

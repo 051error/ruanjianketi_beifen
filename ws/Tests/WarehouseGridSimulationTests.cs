@@ -5457,13 +5457,13 @@ namespace WarehouseGridSimulation.Tests
             var westPt = new GridPoint(1, 1);
             var eastPt = new GridPoint(18, 1);
 
-            // 1. 送货小车 (ApplyRackProximityPenalty = true)：由西向东送货
+            // 1. 送货小车：由西向东送货 (EnableDirectionalParityFlow = true)
             var astar = new AStarPlanner();
-            var deliveryPlan = astar.PlanPath(map, westPt, eastPt, null, null, applyRackProximityPenalty: true);
+            var deliveryPlan = astar.PlanPath(map, westPt, eastPt, null, null, false, null, null, true);
             Assert.IsTrue(deliveryPlan.Success);
 
-            // 2. 返航小车 (ApplyRackProximityPenalty = false)：由东向西返航
-            var returnPlan = astar.PlanPath(map, eastPt, westPt, null, null, applyRackProximityPenalty: false);
+            // 2. 返航小车：由东向西返航 (EnableDirectionalParityFlow = true)
+            var returnPlan = astar.PlanPath(map, eastPt, westPt, null, null, false, null, null, true);
             Assert.IsTrue(returnPlan.Success);
 
             // 3. 对比两车在同一 X 范围 (X=4..15) 的车道坐标分布
@@ -5473,21 +5473,26 @@ namespace WarehouseGridSimulation.Tests
             Assert.IsTrue(deliveryMid.Count > 0);
             Assert.IsTrue(returnMid.Count > 0);
 
-            // 核心断言：送货车必须走外道 (Y > 1)，返航车必须走内道 (Y == 1)
+            // 核心断言：纯动向分流下，东行送货车走偶数行外道 (Y=2 > 1)，西行返航车走奇数行内道 (Y=1)
             foreach (var pt in deliveryMid)
             {
-                Assert.IsTrue(pt.Y > 1, $"送货小车在 X={pt.X} 时必须走外道 (当前 Y={pt.Y} > 1)！");
+                Assert.AreEqual(0, pt.Y % 2, $"送货小车向东巡航在 X={pt.X} 时必须走偶数行车道 (当前 Y={pt.Y})！");
             }
             foreach (var pt in returnMid)
             {
-                Assert.AreEqual(1, pt.Y, $"返航小车在 X={pt.X} 时必须走紧靠货架的内道 (当前 Y={pt.Y} 应为 1)！");
+                Assert.AreEqual(1, pt.Y % 2, $"返航小车向西巡航在 X={pt.X} 时必须走奇数行车道 (当前 Y={pt.Y})！");
             }
+
+            // 两车巡航行完全互斥
+            var deliveryRows = new HashSet<int>(deliveryMid.Select(p => p.Y));
+            var returnRows = new HashSet<int>(returnMid.Select(p => p.Y));
+            Assert.IsFalse(deliveryRows.Overlaps(returnRows), "纯动向分流保障两车行坐标完全互斥！");
 
             // 4. 多机时空 A* 算法的一致性校验
             var (deliverySt, _) = SpaceTimeAStar.SearchPath(
-                map, westPt, eastPt, agentId: 1, isIntervalConflict: null, applyRackProximityPenalty: true);
+                map, westPt, eastPt, agentId: 1, isIntervalConflict: null, applyRackProximityPenalty: false, enableDirectionalParityFlow: true);
             var (returnSt, _) = SpaceTimeAStar.SearchPath(
-                map, eastPt, westPt, agentId: 2, isIntervalConflict: null, applyRackProximityPenalty: false);
+                map, eastPt, westPt, agentId: 2, isIntervalConflict: null, applyRackProximityPenalty: false, enableDirectionalParityFlow: true);
 
             Assert.IsNotNull(deliverySt);
             Assert.IsNotNull(returnSt);
@@ -5497,11 +5502,11 @@ namespace WarehouseGridSimulation.Tests
 
             foreach (var pt in stDeliveryMid)
             {
-                Assert.IsTrue(pt.Y > 1, $"时空 A* 送货小车必须走外道 (Y={pt.Y} > 1)");
+                Assert.AreEqual(0, pt.Y % 2, $"时空 A* 送货小车向东必须在偶数行巡航 (Y={pt.Y})");
             }
             foreach (var pt in stReturnMid)
             {
-                Assert.AreEqual(1, pt.Y, $"时空 A* 返航小车必须走内道 (Y={pt.Y} == 1)");
+                Assert.AreEqual(1, pt.Y % 2, $"时空 A* 返航小车向西必须在奇数行巡航 (Y={pt.Y})");
             }
         }
 
@@ -5625,6 +5630,328 @@ namespace WarehouseGridSimulation.Tests
             {
                 Assert.AreEqual(0, pt.Y % 2, $"时空 A* 偶数上货口送货车必须在偶数行巡航 (当前 Y={pt.Y})");
             }
+        }
+
+        // 场景 147：验证等待区自适应多轨车道负荷均衡选位算法 (横向多排与纵向多列均交替均匀分配，彻底消除单排扎堆垄断)
+        [TestMethod]
+        public void Scenario147_WaitingZoneMultiLaneLoadBalancing()
+        {
+            // 1. 横向等待区测试：4 排 6 列 (Y=20..23, X=10..15)，上货口位于东端 (16, 20)
+            var mapHorizontal = new GridMap(25, 25, 0.55f);
+            var pickH = new Station(1, "横向上货口", StationType.Pick, new GridPoint(16, 20));
+            mapHorizontal.AddStation(pickH);
+
+            int stId = 100;
+            for (int y = 20; y <= 23; y++)
+            {
+                for (int x = 10; x <= 15; x++)
+                {
+                    mapHorizontal.AddStation(new Station(stId++, $"等待位-{y}-{x}", StationType.Waiting, new GridPoint(x, y)));
+                }
+            }
+
+            var routerH = new WaitingZonePathRouter(mapHorizontal);
+            Assert.AreEqual(1, routerH.Blocks.Count, "应识别为一个连续横向等待区块");
+
+            var occupiedH = new HashSet<GridPoint>();
+            var assignedRowsH = new List<int>();
+
+            // 模拟连续 4 台小车依次申请返航车位
+            for (int i = 0; i < 4; i++)
+            {
+                var target = routerH.FindBestWaitingGridForReturn(null, occupiedH, null);
+                Assert.IsTrue(target.HasValue, $"第 {i + 1} 台小车应成功分配车位");
+                occupiedH.Add(target.Value);
+                assignedRowsH.Add(target.Value.Y);
+            }
+
+            // 核心断言：前 4 台小车必须分别被分配到 20, 21, 22, 23 共 4 个完全互异的车道排中，绝不全部扎堆在曼哈顿距离最大的 23 排！
+            var distinctRows = new HashSet<int>(assignedRowsH);
+            Assert.AreEqual(4, distinctRows.Count,
+                $"连续 4 次选位必须交替分配给全部 4 条不同水平车道 (当前分配的行序列: [{string.Join(", ", assignedRowsH)}])！");
+
+            // 2. 纵向等待区测试：6 排 3 列 (Y=10..15, X=5..7)，上货口位于南端 (5, 16)
+            var mapVertical = new GridMap(25, 25, 0.55f);
+            var pickV = new Station(2, "纵向上货口", StationType.Pick, new GridPoint(5, 16));
+            mapVertical.AddStation(pickV);
+
+            int stIdV = 200;
+            for (int y = 10; y <= 15; y++)
+            {
+                for (int x = 5; x <= 7; x++)
+                {
+                    mapVertical.AddStation(new Station(stIdV++, $"纵向等待位-{y}-{x}", StationType.Waiting, new GridPoint(x, y)));
+                }
+            }
+
+            var routerV = new WaitingZonePathRouter(mapVertical);
+            Assert.AreEqual(1, routerV.Blocks.Count, "应识别为一个连续纵向等待区块");
+
+            var occupiedV = new HashSet<GridPoint>();
+            var assignedColsV = new List<int>();
+
+            // 模拟连续 3 台小车依次申请返航车位
+            for (int i = 0; i < 3; i++)
+            {
+                var target = routerV.FindBestWaitingGridForReturn(null, occupiedV, null);
+                Assert.IsTrue(target.HasValue, $"第 {i + 1} 台小车应成功分配车位");
+                occupiedV.Add(target.Value);
+                assignedColsV.Add(target.Value.X);
+            }
+
+            // 核心断言：前 3 台小车必须分别被分配到 5, 6, 7 共 3 个完全互异的垂直列车道中
+            var distinctCols = new HashSet<int>(assignedColsV);
+            Assert.AreEqual(3, distinctCols.Count,
+                $"连续 3 次选位必须交替分配给全部 3 条不同垂直车道 (当前分配的列序列: [{string.Join(", ", assignedColsV)}])！");
+        }
+
+        // 场景 148：验证双轴奇偶正交分道机制 (垂直南北主干道与开阔非货架区送货走偶数列、返航走奇数列，完全错开对向车道)
+        [TestMethod]
+        public void Scenario148_DualAxisParityLaneSeparation()
+        {
+            // 构建开阔无障碍区域 (20x25)，中间为宽达 4 格的垂直南北主干道 (X=10..13, Y=2..22)
+            var map = new GridMap(25, 25, 0.55f);
+
+            // 送货小车：从南向北行驶 (PreferredParityX = 0 偶数列, PreferredParityY = 0)
+            var southStart = new GridPoint(10, 22);
+            var northGoal = new GridPoint(10, 2);
+
+            // 返航小车：从北向南逆向对开 (PreferredParityX = 1 奇数列, PreferredParityY = 1)
+            var northStart = new GridPoint(11, 2);
+            var southGoal = new GridPoint(11, 22);
+
+            // 1. A* 单机算法验证
+            var astar = new AStarPlanner();
+            var deliveryPlan = astar.PlanPath(map, southStart, northGoal, null, null,
+                applyRackProximityPenalty: false, preferredParityY: 0, preferredParityX: 0);
+            var returnPlan = astar.PlanPath(map, northStart, southGoal, null, null,
+                applyRackProximityPenalty: false, preferredParityY: 1, preferredParityX: 1);
+
+            Assert.IsTrue(deliveryPlan.Success);
+            Assert.IsTrue(returnPlan.Success);
+
+            // 提取中间长距离垂直相向巡航段 (Y=6..18)
+            var deliveryVerticalMid = deliveryPlan.Path.Where(pt => pt.Y >= 6 && pt.Y <= 18).ToList();
+            var returnVerticalMid = returnPlan.Path.Where(pt => pt.Y >= 6 && pt.Y <= 18).ToList();
+
+            Assert.IsTrue(deliveryVerticalMid.Count > 0);
+            Assert.IsTrue(returnVerticalMid.Count > 0);
+
+            // 核心断言：送货车必须恒定在偶数列巡航 (X % 2 == 0)，返航车必须恒定在奇数列巡航 (X % 2 == 1)
+            foreach (var pt in deliveryVerticalMid)
+            {
+                Assert.AreEqual(0, pt.X % 2, $"送货车在 Y={pt.Y} 处必须在偶数列巡航 (当前 X={pt.X})！");
+            }
+            foreach (var pt in returnVerticalMid)
+            {
+                Assert.AreEqual(1, pt.X % 2, $"返航车在 Y={pt.Y} 处必须在奇数列巡航 (当前 X={pt.X})！");
+            }
+
+            // 两车在整个相向相交的大道区间内，列坐标完全无交集 (如 X=10 或 12 vs X=11 或 13)
+            var deliveryColSet = new HashSet<int>(deliveryVerticalMid.Select(p => p.X));
+            var returnColSet = new HashSet<int>(returnVerticalMid.Select(p => p.X));
+            Assert.IsFalse(deliveryColSet.Overlaps(returnColSet), "南北相向对开的两辆车列坐标必须彻底错开，绝不迎头对撞！");
+
+            // 2. 多机时空 A* 算法的一致性校验
+            var (stDelivery, _) = SpaceTimeAStar.SearchPath(map, southStart, northGoal, 1, null,
+                applyRackProximityPenalty: false, preferredParityY: 0, preferredParityX: 0);
+            var (stReturn, _) = SpaceTimeAStar.SearchPath(map, northStart, southGoal, 2, null,
+                applyRackProximityPenalty: false, preferredParityY: 1, preferredParityX: 1);
+
+            Assert.IsNotNull(stDelivery);
+            Assert.IsNotNull(stReturn);
+
+            var stDeliveryMid = stDelivery.Where(pt => pt.Y >= 6 && pt.Y <= 18).ToList();
+            var stReturnMid = stReturn.Where(pt => pt.Y >= 6 && pt.Y <= 18).ToList();
+
+            foreach (var pt in stDeliveryMid)
+            {
+                Assert.AreEqual(0, pt.X % 2, $"时空 A* 送货车必须在偶数列巡航 (当前 X={pt.X})");
+            }
+            foreach (var pt in stReturnMid)
+            {
+                Assert.AreEqual(1, pt.X % 2, $"时空 A* 返航车必须在奇数列巡航 (当前 X={pt.X})");
+            }
+        }
+
+        // 场景 149：验证纯动向矢量自适应车道分流与死锁重规划一致性 (对向相向而行车辆无需任何业务标签自动错开，死锁重规划亦遵循该规则)
+        [TestMethod]
+        public void Scenario149_PureDirectionBasedLaneParityAndReplanningConsistency()
+        {
+            var map = new GridMap(25, 25, 0.55f);
+
+            // 1. 测试纯粹对向航行的两辆车 (东向西 vs 西向东，不传入任何 PreferredParity)
+            var eastStart = new GridPoint(2, 4);
+            var eastGoal = new GridPoint(22, 4);
+
+            var westStart = new GridPoint(22, 5);
+            var westGoal = new GridPoint(2, 5);
+
+            var astar = new AStarPlanner();
+            // 启用动向车道分流 (enableDirectionalParityFlow: true)，不指定任何 PreferredParityX/Y，完全依靠底层瞬时移动动向 dx/dy 判断
+            var eastPlan = astar.PlanPath(map, eastStart, eastGoal, null, null, false, null, null, true);
+            var westPlan = astar.PlanPath(map, westStart, westGoal, null, null, false, null, null, true);
+
+            Assert.IsTrue(eastPlan.Success);
+            Assert.IsTrue(westPlan.Success);
+
+            var eastCruising = eastPlan.Path.Where(p => p.X >= 5 && p.X <= 18).ToList();
+            var westCruising = westPlan.Path.Where(p => p.X >= 5 && p.X <= 18).ToList();
+
+            // 核心断言：向东小车巡航全在偶数行 (0)，向西小车巡航全在奇数行 (1)
+            foreach (var pt in eastCruising)
+            {
+                Assert.AreEqual(0, pt.Y % 2, $"纯动向判定：向东小车必须走偶数行 (当前 Y={pt.Y})！");
+            }
+            foreach (var pt in westCruising)
+            {
+                Assert.AreEqual(1, pt.Y % 2, $"纯动向判定：向西小车必须走奇数行 (当前 Y={pt.Y})！");
+            }
+
+            var eastRows = new HashSet<int>(eastCruising.Select(p => p.Y));
+            var westRows = new HashSet<int>(westCruising.Select(p => p.Y));
+            Assert.IsFalse(eastRows.Overlaps(westRows), "相向对开的两辆小车行坐标完全互斥错开，零相撞可能！");
+
+            // 2. 验证死锁应急重规划时同样服从该动向车道规则 (模拟单车避障时重规划)
+            // 假设东行小车在 (10, 4) 前方 (11, 4) 遭遇障碍物受阻
+            var dynamicObstacles = new HashSet<GridPoint> { new GridPoint(11, 4) };
+            var replanResult = astar.PlanPath(map, new GridPoint(10, 4), eastGoal, p => p != eastGoal && dynamicObstacles.Contains(p), null, false, null, null, true);
+            Assert.IsTrue(replanResult.Success);
+            // 验证重规划后的路径：在 (11, 4) 避障绕行结束后，重新向东直行巡航 (X >= 14) 时，依然坚定回归走偶数行 (Y=4)
+            var replanEastCruising = replanResult.Path.Where(p => p.X >= 14 && p.X <= 20).ToList();
+            Assert.IsTrue(replanEastCruising.Count > 0);
+            foreach (var pt in replanEastCruising)
+            {
+                Assert.AreEqual(0, pt.Y % 2, $"死锁重规划后小车向东巡航依然严格走偶数行 (当前 Y={pt.Y})，绝不串入对向奇数行引发二次对撞！");
+            }
+        }
+
+        // 场景 150：验证同上货口分派东西对向小车基于 (目标点-当前点) 动向矢量实现互斥行分流 (彻底杜绝同口左右分派顶牛)
+        [TestMethod]
+        public void Scenario150_SamePickStationOpposingDeliveriesSeparateByDirectionalParity()
+        {
+            var map = new GridMap(30, 30, 0.55f);
+            var pickPos = new GridPoint(12, 22);
+
+            // 车辆 1：在上货口 (12, 22) 装货，目标在左侧 (西侧，X 跨度减少) -> (2, 20)
+            var westGoal = new GridPoint(2, 20);
+            // 车辆 2：在上货口 (12, 22) 装货，目标在右侧 (东侧，X 跨度增加) -> (22, 20)
+            var eastGoal = new GridPoint(22, 20);
+
+            var astar = new AStarPlanner();
+            var westPlan = astar.PlanPath(map, pickPos, westGoal, null, null, false, null, null, true);
+            var eastPlan = astar.PlanPath(map, pickPos, eastGoal, null, null, false, null, null, true);
+
+            Assert.IsTrue(westPlan.Success);
+            Assert.IsTrue(eastPlan.Success);
+
+            // 提取西行长途巡航段与东行长途巡航段 (X 偏离起点 >= 2 格)
+            var westCruising = westPlan.Path.Where(pt => pt != pickPos && pt != westGoal && pt.X <= 9).ToList();
+            var eastCruising = eastPlan.Path.Where(pt => pt != pickPos && pt != eastGoal && pt.X >= 15).ToList();
+
+            Assert.IsTrue(westCruising.Count > 0);
+            Assert.IsTrue(eastCruising.Count > 0);
+
+            // 西行小车 (目标点 X < 当前点 X) 严格走奇数行 (1)
+            foreach (var pt in westCruising)
+            {
+                Assert.AreEqual(1, pt.Y % 2, $"向西行驶小车在 X={pt.X} 处必须在奇数行巡航 (当前 Y={pt.Y})！");
+            }
+
+            // 东行小车 (目标点 X > 当前点 X) 严格走偶数行 (0)
+            foreach (var pt in eastCruising)
+            {
+                Assert.AreEqual(0, pt.Y % 2, $"向东行驶小车在 X={pt.X} 处必须在偶数行巡航 (当前 Y={pt.Y})！");
+            }
+
+            // 多机时空 A* 算法验证相同行为
+            var (stWest, _) = SpaceTimeAStar.SearchPath(map, pickPos, westGoal, 1, null, applyRackProximityPenalty: false, enableDirectionalParityFlow: true);
+            var (stEast, _) = SpaceTimeAStar.SearchPath(map, pickPos, eastGoal, 2, null, applyRackProximityPenalty: false, enableDirectionalParityFlow: true);
+
+            Assert.IsNotNull(stWest);
+            Assert.IsNotNull(stEast);
+
+            var stWestCruising = stWest.Where(pt => pt != pickPos && pt != westGoal && pt.X <= 9).ToList();
+            var stEastCruising = stEast.Where(pt => pt != pickPos && pt != eastGoal && pt.X >= 15).ToList();
+
+            foreach (var pt in stWestCruising)
+            {
+                Assert.AreEqual(1, pt.Y % 2, $"时空 A* 向西小车必须在奇数行巡航 (当前 Y={pt.Y})");
+            }
+            foreach (var pt in stEastCruising)
+            {
+                Assert.AreEqual(0, pt.Y % 2, $"时空 A* 向东小车必须在偶数行巡航 (当前 Y={pt.Y})");
+            }
+        }
+
+        // 场景 152：验证分拣机群初始化自动对齐车道朝向、车位紧凑排布与待命静止
+        [TestMethod]
+        public void Scenario152_SortingFleetInitialAutoAlignmentAndTightQueueDeployment()
+        {
+            // 验证分拣模式初始化部署时机群朝向与车道首步100%重合，车位紧凑无空档且启动前保持静止。
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            var dir = new DirectoryInfo(baseDir);
+            string mapsDir = null;
+            for (int i = 0; i < 10 && dir != null; i++)
+            {
+                string candidate = Path.Combine(dir.FullName, "ws", "Skiasharp", "maps");
+                if (Directory.Exists(candidate)) { mapsDir = candidate; break; }
+                dir = dir.Parent;
+            }
+
+            Assert.IsNotNull(mapsDir);
+            string mapPath = Path.Combine(mapsDir, "WarehouseMap_4L_72U_80W_v2.json");
+            Assert.IsTrue(File.Exists(mapPath));
+
+            var (map, data) = MapLoader.LoadFromFile(mapPath);
+            var router = new WaitingZonePathRouter(map);
+            var app = new SimulationApp();
+            app.LoadMapFromJson(File.ReadAllText(mapPath));
+
+            var view = new DummyView();
+            var notify = new DummyNotificationSink();
+            using var presenter = new WarehouseGridSimulation.Skia.UI.MultiRobotPresenter(app, view, notify);
+            presenter.Mode = SimulationMode.Sorting;
+
+            // 选择 50 台小车部署
+            presenter.GenerateRandomRobots(50);
+
+            Assert.AreEqual(50, app.Robots.Count, "分拣机群应精准部署 50 台小车");
+            Assert.IsTrue(app.IsNavigationPaused, "未点击启动前机群必须处于导航暂停静止状态");
+
+            // 验证每台等待区小车朝向与出站路径首步矢量 100% 吻合
+            foreach (var r in app.Engine.Robots)
+            {
+                if (router.IsInWaitingZone(r.ConfirmedGrid))
+                {
+                    var path = router.GetPrecomputedPathToPick(r.ConfirmedGrid);
+                    if (path != null && path.Count >= 2)
+                    {
+                        var next = path[1];
+                        float expectedHeading = (float)Math.Atan2(next.Y - r.ConfirmedGrid.Y, next.X - r.ConfirmedGrid.X);
+                        float diff = Math.Abs(WarehouseGridSimulation.Core.Geometry.Pose2D.NormalizeAngle(r.Position.Heading - expectedHeading));
+                        Assert.IsTrue(diff < 1e-3f, $"小车 #{r.Id} 位于 {r.ConfirmedGrid}，初始航向必须直接对齐车道首步矢量 (实际={r.Position.Heading}, 期望={expectedHeading})");
+                    }
+                }
+            }
+
+            // 单步推进验证：全员速度与角速度严格保持为 0，零自旋、零滑行
+            app.Engine.StepSingleTick();
+            foreach (var r in app.Engine.Robots)
+            {
+                Assert.AreEqual(0f, r.LinearVelocity, 1e-4f, $"小车 #{r.Id} 未启动前线速度必须为 0");
+                Assert.AreEqual(0f, r.AngularVelocity, 1e-4f, $"小车 #{r.Id} 未启动前角速度必须为 0 (无需自旋)");
+            }
+        }
+
+        private sealed class DummyView : WarehouseGridSimulation.Skia.UI.Presentation.IMultiRobotView
+        {
+            public void ShowStatus(WarehouseGridSimulation.Skia.UI.Presentation.UiStatus status) { }
+        }
+
+        private sealed class DummyNotificationSink : WarehouseGridSimulation.Skia.UI.Presentation.IUserNotificationSink
+        {
+            public void Show(WarehouseGridSimulation.Skia.UI.Presentation.UiNotification notification) { }
         }
     }
 }

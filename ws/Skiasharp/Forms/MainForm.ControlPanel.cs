@@ -1732,6 +1732,18 @@ namespace WarehouseGridSimulation.Skia.Forms
                 {
                     return $"等待位({r.GridPosition.X},{r.GridPosition.Y})";
                 }
+
+                if (r.SortingStage == SortingTaskStatus.MovingToWait)
+                {
+                    var dest = (r.CurrentPath != null && r.CurrentPath.Count > 0)
+                        ? r.CurrentPath[^1]
+                        : r.PendingReturnTarget;
+                    if (dest.HasValue)
+                    {
+                        return $"返航({dest.Value.X},{dest.Value.Y})";
+                    }
+                    return "返航中";
+                }
             }
 
             if (index >= 0 && index < multiTargets.Count)

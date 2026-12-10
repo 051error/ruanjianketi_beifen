@@ -37,5 +37,16 @@ namespace WarehouseGridSimulation.Core.Planning
             GridPoint start,
             GridPoint goal,
             Func<GridPoint, bool> isDynamicBlocked = null);
+
+        PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost,
+            bool applyRackProximityPenalty,
+            int? preferredParityY,
+            int? preferredParityX,
+            bool enableDirectionalParityFlow);
     }
 }

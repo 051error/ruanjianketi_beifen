@@ -246,7 +246,16 @@ namespace WarehouseGridSimulation.Core.Planning
             {
                 var dynamicObstacles = engine.GetDynamicObstaclesForReplanning(robotId);
                 var constraint = engine.GetNavigationConstraint(robotId);
-                var planResult = engine.PathPlanner.PlanPath(engine.Map, robot.ConfirmedGrid, originalGoal.Value, pt => pt != originalGoal.Value && (dynamicObstacles.Contains(pt) || (constraint != null && constraint.IsForbidden(pt))));
+                var planResult = engine.PathPlanner.PlanPath(
+                    engine.Map,
+                    robot.ConfirmedGrid,
+                    originalGoal.Value,
+                    pt => pt != originalGoal.Value && (dynamicObstacles.Contains(pt) || (constraint != null && constraint.IsForbidden(pt))),
+                    null,
+                    false,
+                    null,
+                    null,
+                    true);
                 if (planResult.Success && planResult.Path != null && planResult.Path.Count > 0)
                 {
                     LoadRobotPathWithCentering(robotId, planResult.Path, 0, engine, constraint);
