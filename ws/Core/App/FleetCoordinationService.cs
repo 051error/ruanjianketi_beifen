@@ -137,6 +137,23 @@ namespace WarehouseGridSimulation.Core.App
                     int? preferredParityY = null;
                     int? preferredParityX = null;
 
+                    int[] rowLoads = null;
+                    int[] colLoads = null;
+                    if (map != null && capturedEngine?.Robots != null)
+                    {
+                        rowLoads = new int[map.Height];
+                        colLoads = new int[map.Width];
+                        foreach (var otherRobot in capturedEngine.Robots)
+                        {
+                            if (otherRobot.Id != robotId)
+                            {
+                                var pt = otherRobot.ConfirmedGrid;
+                                if (pt.Y >= 0 && pt.Y < map.Height) rowLoads[pt.Y]++;
+                                if (pt.X >= 0 && pt.X < map.Width) colLoads[pt.X]++;
+                            }
+                        }
+                    }
+
                     var result = (planner ?? MultiAgentPlannerRegistry.Default).Plan(map, new List<AgentTask> { new AgentTask(robotId, startGrid, target) }, new MultiAgentPlanOptions
                     {
                         TimeoutMilliseconds = 2000,
@@ -146,6 +163,8 @@ namespace WarehouseGridSimulation.Core.App
                         EnableDirectionalParityFlow = true,
                         PreferredParityY = preferredParityY,
                         PreferredParityX = preferredParityX,
+                        LaneRowCongestionLoads = rowLoads,
+                        LaneColCongestionLoads = colLoads,
                         IsDynamicBlocked = point =>
                         {
                             if (point == target) return false;

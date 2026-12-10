@@ -88,6 +88,22 @@ namespace WarehouseGridSimulation.Core.Planning
             int? preferredParityX,
             bool enableDirectionalParityFlow)
         {
+            return PlanPath(map, start, goal, isDynamicBlocked, customStepCost, applyRackProximityPenalty, preferredParityY, preferredParityX, enableDirectionalParityFlow, null, null);
+        }
+
+        public PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost,
+            bool applyRackProximityPenalty,
+            int? preferredParityY,
+            int? preferredParityX,
+            bool enableDirectionalParityFlow,
+            int[] laneRowLoads,
+            int[] laneColLoads)
+        {
             if (map == null) throw new ArgumentNullException(nameof(map));
 
             // 1. 起终点校验
@@ -215,6 +231,24 @@ namespace WarehouseGridSimulation.Core.Planning
                             stepCost += 0.50f;
                         }
                     }
+
+                    // 3. 动态车道负荷阻抗 (同向多车道平滑分流：当某行/列车多时自动导流至空闲合规平行车道，终点临近 <= 3 格平滑豁免)
+                    if (neighbor != goal && neighbor.ManhattanDistance(goal) > 3)
+                    {
+                        int aDx = neighbor.X - current.Pt.X;
+                        int aDy = neighbor.Y - current.Pt.Y;
+                        if (aDx != 0 && laneRowLoads != null && neighbor.Y >= 0 && neighbor.Y < laneRowLoads.Length)
+                        {
+                            int rLoad = laneRowLoads[neighbor.Y];
+                            if (rLoad > 0) stepCost += Math.Min(4.0f, rLoad * 1.0f);
+                        }
+                        if (aDy != 0 && laneColLoads != null && neighbor.X >= 0 && neighbor.X < laneColLoads.Length)
+                        {
+                            int cLoad = laneColLoads[neighbor.X];
+                            if (cLoad > 0) stepCost += Math.Min(4.0f, cLoad * 1.0f);
+                        }
+                    }
+
                     float newG = currentG + stepCost;
 
                     if (!costSoFar.TryGetValue(nextState, out float bestG) || newG < bestG)

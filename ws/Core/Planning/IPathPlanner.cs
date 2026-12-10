@@ -48,5 +48,18 @@ namespace WarehouseGridSimulation.Core.Planning
             int? preferredParityY,
             int? preferredParityX,
             bool enableDirectionalParityFlow);
+
+        PathPlanResult PlanPath(
+            GridMap map,
+            GridPoint start,
+            GridPoint goal,
+            Func<GridPoint, bool> isDynamicBlocked,
+            Func<GridPoint, GridPoint, float> customStepCost,
+            bool applyRackProximityPenalty,
+            int? preferredParityY,
+            int? preferredParityX,
+            bool enableDirectionalParityFlow,
+            int[] laneRowLoads,
+            int[] laneColLoads) => PlanPath(map, start, goal, isDynamicBlocked, customStepCost, applyRackProximityPenalty, preferredParityY, preferredParityX, enableDirectionalParityFlow);
     }
 }

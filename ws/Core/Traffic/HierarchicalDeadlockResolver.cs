@@ -26,6 +26,23 @@ namespace WarehouseGridSimulation.Core.Traffic
             return engine.Map.WaitingStations.Any(s => s.Position == robot.ConfirmedGrid);
         }
 
+        private static (int[] RowLoads, int[] ColLoads) GetLaneCongestionLoads(SimulationEngine engine, int excludeRobotId)
+        {
+            if (engine?.Map == null || engine.Robots == null) return (null, null);
+            var rowLoads = new int[engine.Map.Height];
+            var colLoads = new int[engine.Map.Width];
+            foreach (var other in engine.Robots)
+            {
+                if (other.Id != excludeRobotId)
+                {
+                    var pt = other.ConfirmedGrid;
+                    if (pt.Y >= 0 && pt.Y < engine.Map.Height) rowLoads[pt.Y]++;
+                    if (pt.X >= 0 && pt.X < engine.Map.Width) colLoads[pt.X]++;
+                }
+            }
+            return (rowLoads, colLoads);
+        }
+
         private static NavigationConstraint GetEffectiveNavigationConstraint(int robotId, SimulationEngine engine)
         {
             // 获取小车的有效导航约束；若处于返航状态 (MovingToWait)，动态合并等待区防跨区借道与出站走廊禁行约束。
@@ -153,7 +170,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                 // 单车侧向自主动态绕障：直接使用轻量极速单智能体 A* 算法求解，耗时 < 0.3ms
                 if (engine.PathPlanner != null)
                 {
-                    var singleResult = engine.PathPlanner.PlanPath(engine.Map, r.ConfirmedGrid, goal, pt => pt != goal && blockedByOthers.Contains(pt), null, false, null, null, true);
+                    var (sRowLoads, sColLoads) = GetLaneCongestionLoads(engine, robotId);
+                    var singleResult = engine.PathPlanner.PlanPath(engine.Map, r.ConfirmedGrid, goal, pt => pt != goal && blockedByOthers.Contains(pt), null, false, null, null, true, sRowLoads, sColLoads);
                     if (singleResult.Success && singleResult.Path?.Count > 1)
                     {
                         path = singleResult.Path;
@@ -261,7 +279,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                             blockedByOthers.Add(victimMc.CurrentPath[victimMc.AuthorizedIndex + 1]);
                         }
 
-                        var singleResult = engine.PathPlanner.PlanPath(engine.Map, victimRobot.ConfirmedGrid, target, pt => pt != target && blockedByOthers.Contains(pt), null, false, null, null, true);
+                        var (vRowLoads, vColLoads) = GetLaneCongestionLoads(engine, victimId);
+                        var singleResult = engine.PathPlanner.PlanPath(engine.Map, victimRobot.ConfirmedGrid, target, pt => pt != target && blockedByOthers.Contains(pt), null, false, null, null, true, vRowLoads, vColLoads);
                         if (singleResult.Success && singleResult.Path != null && singleResult.Path.Count > 1)
                         {
                             engine.LoadRobotPathWithCentering(victimId, singleResult.Path, 0, victimConstraint);
@@ -315,7 +334,8 @@ namespace WarehouseGridSimulation.Core.Traffic
                         }
                     }
 
-                    var queueBypassResult = engine.PathPlanner?.PlanPath(engine.Map, qr.ConfirmedGrid, qTarget, pt => pt != qTarget && blockedByOthers.Contains(pt), null, false, null, null, true);
+                    var (qRowLoads, qColLoads) = GetLaneCongestionLoads(engine, queueRobotId);
+                    var queueBypassResult = engine.PathPlanner?.PlanPath(engine.Map, qr.ConfirmedGrid, qTarget, pt => pt != qTarget && blockedByOthers.Contains(pt), null, false, null, null, true, qRowLoads, qColLoads);
                     if (queueBypassResult != null && queueBypassResult.Success && queueBypassResult.Path != null && queueBypassResult.Path.Count > 1)
                     {
                         engine.LoadRobotPathWithCentering(queueRobotId, queueBypassResult.Path, 0, qConstraint);
@@ -385,12 +405,23 @@ namespace WarehouseGridSimulation.Core.Traffic
             {
                 var planner = engine.MultiAgentPathPlanner;
                 var currentMap = engine.Map;
+                var rowLoads = new int[currentMap.Height];
+                var colLoads = new int[currentMap.Width];
+                foreach (var otherRobot in engine.Robots)
+                {
+                    var pt = otherRobot.ConfirmedGrid;
+                    if (pt.Y >= 0 && pt.Y < currentMap.Height) rowLoads[pt.Y]++;
+                    if (pt.X >= 0 && pt.X < currentMap.Width) colLoads[pt.X]++;
+                }
+
                 var planOpt = new MultiAgentPlanOptions
                 {
                     TimeoutMilliseconds = 1500,
                     WhcaWindowK = 18,
                     EcbsSuboptimality = 1.30,
                     EnableDirectionalParityFlow = true,
+                    LaneRowCongestionLoads = rowLoads,
+                    LaneColCongestionLoads = colLoads,
                     IsDynamicBlocked = pt => dynamicObstaclesForMa.Contains(pt)
                 };
 

@@ -43,10 +43,12 @@ namespace WarehouseGridSimulation.Core.Planning
             bool applyRackProximityPenalty = true,
             int? preferredParityY = null,
             int? preferredParityX = null,
-            bool enableDirectionalParityFlow = false)
+            bool enableDirectionalParityFlow = false,
+            int[] laneRowLoads = null,
+            int[] laneColLoads = null)
         {
             // 执行带保守连续时间区间检验与动态障碍过滤的时空 A* 搜索。
-            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托; applyRackProximityPenalty: 是否施加靠近货架通道的静态地形成本惩罚; preferredParityY: 可选的目标车道行数奇偶偏好; preferredParityX: 可选的目标车道列数奇偶偏好; enableDirectionalParityFlow: 是否启用基于瞬时移动动向矢量的车道奇偶分流机制。
+            // map: 仓储栅格地图; start: 规划起点网格; target: 规划终点网格; agentId: 智能体全局编号; isIntervalConflict: 时空碰撞冲突校验委托; maxSteps: 最大时间步长上限; suboptimality: 次优启发式松弛因子; isDynamicBlocked: 动态障碍物过滤委托; applyRackProximityPenalty: 是否施加靠近货架通道的静态地形成本惩罚; preferredParityY: 可选的目标车道行数奇偶偏好; preferredParityX: 可选的目标车道列数奇偶偏好; enableDirectionalParityFlow: 是否启用基于瞬时移动动向矢量的车道奇偶分流机制; laneRowLoads: 可选的全场各行小车负荷密度快照; laneColLoads: 可选的全场各列小车负荷密度快照。
             if (start == target)
             {
                 var p = new List<GridPoint> { start };
@@ -207,6 +209,21 @@ namespace WarehouseGridSimulation.Core.Planning
                             if (Math.Abs(nextPt.X % 2) != preferredParityX.Value)
                             {
                                 stepCost += 0.50;
+                            }
+                        }
+
+                        // 3. 动态车道负荷阻抗 (同向多车道平滑分流：当某行/列车多时自动导流至空闲合规平行车道，终点临近 <= 3 格平滑豁免)
+                        if (d > 0 && nextPt != target && nextPt.ManhattanDistance(target) > 3)
+                        {
+                            if (outDir.X != 0 && laneRowLoads != null && ny >= 0 && ny < laneRowLoads.Length)
+                            {
+                                int rLoad = laneRowLoads[ny];
+                                if (rLoad > 0) stepCost += Math.Min(4.0, rLoad * 1.0);
+                            }
+                            if (outDir.Y != 0 && laneColLoads != null && nx >= 0 && nx < laneColLoads.Length)
+                            {
+                                int cLoad = laneColLoads[nx];
+                                if (cLoad > 0) stepCost += Math.Min(4.0, cLoad * 1.0);
                             }
                         }
                     }

@@ -86,6 +86,16 @@ namespace WarehouseGridSimulation.Core.Planning
         /// 可选的目标车道列数奇偶偏好 (0: 偏好偶数列, 1: 偏好奇数列, null: 无偏好)。
         /// </summary>
         public int? PreferredParityX { get; set; } = null;
+
+        /// <summary>
+        /// 可选的全场各行实时小车负荷密度快照 (用于同向多车道平滑分流)。
+        /// </summary>
+        public int[] LaneRowCongestionLoads { get; set; } = null;
+
+        /// <summary>
+        /// 可选的全场各列实时小车负荷密度快照 (用于同向多车道平滑分流)。
+        /// </summary>
+        public int[] LaneColCongestionLoads { get; set; } = null;
     }
 
     /// <summary>

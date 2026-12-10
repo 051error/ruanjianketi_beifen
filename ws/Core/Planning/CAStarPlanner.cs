@@ -132,7 +132,9 @@ namespace WarehouseGridSimulation.Core.Planning
                     applyRackProximityPenalty: opt.ApplyRackProximityPenalty,
                     preferredParityY: opt.PreferredParityY,
                     preferredParityX: opt.PreferredParityX,
-                    enableDirectionalParityFlow: opt.EnableDirectionalParityFlow);
+                    enableDirectionalParityFlow: opt.EnableDirectionalParityFlow,
+                    laneRowLoads: opt.LaneRowCongestionLoads,
+                    laneColLoads: opt.LaneColCongestionLoads);
 
                 if (p == null || p.Count == 0)
                 {
