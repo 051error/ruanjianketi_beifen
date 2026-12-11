@@ -89,7 +89,20 @@ namespace WarehouseGridSimulation.Core.Traffic
                 if (controller != null && controller.HasPath && !controller.IsPathCompleted)
                 {
                     int lookaheadSteps = (robots.Count <= 1) ? 9999 : config.LookaheadAuthorizationSteps;
-                    while (controller.AuthorizedIndex < controller.CurrentPath.Count - 1 &&
+                    int maxAllowedIndex = controller.CurrentPath.Count - 1;
+
+                    if (robots.Count > 1 && config.EnableStraightSegmentLookaheadConstraint)
+                    {
+                        int nextTurnIdx = FindNextTurnIndex(controller.CurrentPath, controller.CurrentTargetIndex);
+                        // 若前方存在拐角点，且小车物理车身尚未确认抵达该拐点 (尚在长直道上行驶)，前瞻授权上限刚性封顶于直道尽头拐角点
+                        if (nextTurnIdx < controller.CurrentPath.Count - 1 &&
+                            robot.ConfirmedGrid != controller.CurrentPath[nextTurnIdx])
+                        {
+                            maxAllowedIndex = nextTurnIdx;
+                        }
+                    }
+
+                    while (controller.AuthorizedIndex < maxAllowedIndex &&
                            controller.AuthorizedIndex < controller.CurrentTargetIndex + lookaheadSteps)
                     {
                         int fromIndex = controller.AuthorizedIndex;
@@ -106,7 +119,10 @@ namespace WarehouseGridSimulation.Core.Traffic
 
                         if (reservationManager.TryAcquireStepAuthorization(robot.Id, fromGrid, toGrid, out string failReason))
                         {
-                            controller.UpdateAuthorization(toIndex); if (_authorizationFailures.TryGetValue(robot.Id, out var previousFailure)) { logAction?.Invoke($"[交通授权恢复] 机器人 #{robot.Id}: {previousFailure.FromGrid} -> {previousFailure.ToGrid} 已获授权。"); } _authorizationFailures.Remove(robot.Id);
+                            controller.UpdateAuthorization(toIndex);
+                            _reservationProgressTimes[robot.Id] = simulationTime;
+                            _reservationProgressIndices[robot.Id] = controller.CurrentTargetIndex;
+                            if (_authorizationFailures.TryGetValue(robot.Id, out var previousFailure)) { logAction?.Invoke($"[交通授权恢复] 机器人 #{robot.Id}: {previousFailure.FromGrid} -> {previousFailure.ToGrid} 已获授权。"); } _authorizationFailures.Remove(robot.Id);
                         }
                         else
                         {
@@ -151,9 +167,22 @@ namespace WarehouseGridSimulation.Core.Traffic
                     continue;
                 }
 
-                if (controller.AuthorizedIndex <= controller.CurrentTargetIndex ||
-                    robot.LinearVelocity > robot.Config.SpeedTolerance ||
-                    Math.Abs(robot.AngularVelocity) > 0.05f) continue;
+                // 1. 若授权未超出当前目标，无需回收
+                if (controller.AuthorizedIndex <= controller.CurrentTargetIndex) continue;
+
+                // 2. 运动中、自旋对齐中或正在执行有效指令的小车正在积极推进，豁免看门狗回收并刷新计时
+                bool isRotating = robot.MotionState is RobotMotionState.TurningLeft or RobotMotionState.TurningRight ||
+                                  Math.Abs(robot.AngularVelocity) > 0.02f ||
+                                  robot.ActiveCommand.Type == RobotCommandType.RotateAngle;
+                bool isMoving = robot.LinearVelocity > robot.Config.SpeedTolerance ||
+                                robot.ActiveCommand.Type == RobotCommandType.MoveDistance;
+
+                if (isRotating || isMoving)
+                {
+                    _reservationProgressTimes[robot.Id] = simulationTime;
+                    continue;
+                }
+
                 float lastProgressTime = _reservationProgressTimes.TryGetValue(robot.Id, out float time) ? time : simulationTime;
                 if (simulationTime - lastProgressTime < config.ReservationProgressTimeoutSeconds) continue;
 
@@ -231,6 +260,41 @@ namespace WarehouseGridSimulation.Core.Traffic
                 .ToList();
             reservationManager.ReleaseRobotReservations(robot.Id, robot.ConfirmedGrid);
             reservationManager.TryAcquireMultiGridOverlapLock(robot.Id, overlappingGrids, out _);
+        }
+
+        public static int FindNextTurnIndex(IReadOnlyList<GridPoint> path, int startIndex)
+        {
+            // 从指定起点向终点扫描路径，查找第一个发生正交变向的拐弯点索引 (若前方全为直道则返回终点索引)。
+            if (path == null || path.Count < 3) return path?.Count - 1 ?? 0;
+            int start = Math.Clamp(startIndex, 0, path.Count - 1);
+            for (int i = start; i < path.Count - 1; i++)
+            {
+                if (MotionController.IsTurnAhead(path, i))
+                {
+                    return i;
+                }
+            }
+            return path.Count - 1;
+        }
+
+        public static bool IsTurnAlignedAtCorner(SimulatedRobot robot, IReadOnlyList<GridPoint> path, int cornerIndex)
+        {
+            // 判定小车是否已在拐角点停稳并且车头朝向已精准正交对齐下一段新直道。
+            if (robot == null || path == null || cornerIndex <= 0 || cornerIndex >= path.Count - 1) return true;
+            // 必须已经物理抵达拐角点栅格
+            if (robot.ConfirmedGrid != path[cornerIndex]) return false;
+
+            // 计算转向后下一段直道的正交期望航向
+            int segDx = path[cornerIndex + 1].X - path[cornerIndex].X;
+            int segDy = path[cornerIndex + 1].Y - path[cornerIndex].Y;
+            if (segDx == 0 && segDy == 0) return true;
+
+            float desiredHeading = MotionController.SnapToOrthogonalHeading((float)Math.Atan2(segDy, segDx));
+            float angleDiff = Pose2D.AngleDifference(desiredHeading, robot.Position.Heading);
+
+            // 车头航向在容差内且角速度已归零停稳，方可判定转向完成
+            return Math.Abs(angleDiff) <= robot.Config.HeadingTolerance &&
+                   Math.Abs(robot.AngularVelocity) <= 0.05f;
         }
     }
 }

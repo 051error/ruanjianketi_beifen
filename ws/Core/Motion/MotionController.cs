@@ -115,7 +115,7 @@ namespace WarehouseGridSimulation.Core.Motion
             _dockingPid.Reset();
         }
 
-        private static float SnapToOrthogonalHeading(float heading)
+        public static float SnapToOrthogonalHeading(float heading)
         {
             // 将浮点航向角规约对齐至最接近的标准正交四方向之一。
             // heading: 原始浮点航向角弧度值。
@@ -129,7 +129,7 @@ namespace WarehouseGridSimulation.Core.Motion
             return (norm > 0f) ? pi : -pi;
         }
 
-        private static bool IsTurnAhead(IReadOnlyList<GridPoint> path, int index)
+        public static bool IsTurnAhead(IReadOnlyList<GridPoint> path, int index)
         {
             // 判定指定路径节点处是否需要改变行进方向。
             // index: 当前节点在路径中的索引。
@@ -255,8 +255,9 @@ namespace WarehouseGridSimulation.Core.Motion
                 bool isAlignedAhead = (projRemaining <= 0.001f && dist <= 0.002f) || (dist <= 0.001f);
                 bool isOvershotWhenStopped = !isHomeDocking && isStopped && projRemaining <= 0.001f && dist <= 0.025f;
                 bool isAuthEndDocked = isAuthorizedSegmentEnd && isStopped && dist <= 0.020f;
+                bool isAuthExtendedDocked = !isAuthorizedSegmentEnd && (CurrentTargetIndex < AuthorizedIndex) && !isNextTurn && isStopped && dist <= 0.020f;
 
-                bool isDocked = isAlignedAhead || isOvershotWhenStopped || isAuthEndDocked;
+                bool isDocked = isAlignedAhead || isOvershotWhenStopped || isAuthEndDocked || isAuthExtendedDocked;
                 if (isDocked)
                 {
                     if (isStopped)
@@ -280,16 +281,22 @@ namespace WarehouseGridSimulation.Core.Motion
                         }
                         else if (isAuthorizedSegmentEnd)
                         {
+                            // 真正处于授权终点且前方尚未取得新授权：保持在当前中心抱闸等待
                             IsAwaitingAuthorization = true;
                             return RobotCommand.Stop;
                         }
                         else
                         {
-                            // 转向点中心停稳后切换到下一节点进行转向，由真实运动学闭环推进
+                            // 转向点停稳或授权已更新解禁：安全推进至下一节点继续行进
                             CurrentTargetIndex++;
                             if (CurrentTargetIndex >= CurrentPath.Count)
                             {
                                 IsPathCompleted = true;
+                                return RobotCommand.Stop;
+                            }
+                            if (CurrentTargetIndex > AuthorizedIndex)
+                            {
+                                IsAwaitingAuthorization = true;
                                 return RobotCommand.Stop;
                             }
                         }

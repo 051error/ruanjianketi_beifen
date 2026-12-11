@@ -441,5 +441,79 @@ namespace WarehouseGridSimulation.Tests
             Assert.IsTrue(breakSucceeded, "携带导航约束的两车迎面死锁时，必须成功触发侧向变道或协同重规划");
             Assert.AreEqual(0, engine.CollisionDetector.TotalCollisionCount, "全流程不得发生碰撞");
         }
+
+        [TestMethod]
+        public void Scenario157_StraightSegmentReservationClampedAtCornerUntilTurnCompleted()
+        {
+            // 验证小车在长直道前瞻预约只到直道尽头拐角点，严格在拐角完成自旋转向后才解禁下一条直道的预约，且横向小车免遭隔空拦截。
+            var map = new GridMap(20, 20, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig
+            {
+                FixedDeltaTime = 0.1f,
+                LookaheadAuthorizationSteps = 4,
+                EnableStraightSegmentLookaheadConstraint = true
+            });
+
+            // 1号车路径：向东直行至 (5, 1) 然后向南拐入垂直车道
+            var path1 = new List<GridPoint>
+            {
+                new GridPoint(1, 1),
+                new GridPoint(2, 1),
+                new GridPoint(3, 1),
+                new GridPoint(4, 1),
+                new GridPoint(5, 1), // 拐角点 (索引 4)
+                new GridPoint(5, 2), // 垂直新直道 (索引 5)
+                new GridPoint(5, 3),
+                new GridPoint(5, 4)
+            };
+
+            var robot1 = new SimulatedRobot(1, new GridPoint(1, 1), 0f, 0.55f);
+            var robot2 = new SimulatedRobot(2, new GridPoint(5, 5), -(float)Math.PI * 0.5f, 0.55f); // 2号车在垂直车道向北
+            engine.AddRobot(robot1);
+            engine.AddRobot(robot2);
+
+            engine.ReservationManager.RegisterRobotInitialGrid(robot1.Id, new GridPoint(1, 1));
+            engine.ReservationManager.RegisterRobotInitialGrid(robot2.Id, new GridPoint(5, 5));
+
+            robot1.Controller.SetPath(path1, initialAuthorizedIndex: 0, startTargetIndex: 1);
+
+            // 1. 推进小车 1 的前瞻授权：由于开启直道尽头约束，授权应刚性封顶于拐角点 (5, 1) 索引 4
+            engine.TrafficCoordinator.UpdateLookaheadAuthorizations(
+                engine.Robots,
+                engine.Robots.ToDictionary(r => r.Id, r => r.Controller),
+                engine.ReservationManager,
+                engine.Config,
+                null,
+                dt: 0.1f,
+                simulationTime: 1.0f,
+                logAction: null);
+
+            Assert.AreEqual(4, robot1.Controller.AuthorizedIndex, "小车在长直道上的前瞻预约必须严格封顶于直道尽头拐角点 (5, 1)");
+            Assert.IsFalse(engine.ReservationManager.ReservedGrids.ContainsKey(new GridPoint(5, 2)), "转弯后的新直道网格 (5, 2) 严禁被提前隔空预约！");
+
+            // 2. 验证横向小车 2 可以顺利申请并获得 (5, 2) 的通行授权，完全不被拐角前的小车 1 阻挡
+            bool r2Acquired = engine.ReservationManager.TryAcquireStepAuthorization(robot2.Id, new GridPoint(5, 3), new GridPoint(5, 2), out _);
+            Assert.IsTrue(r2Acquired, "横向直行小车应能够顺利获取通行授权，免遭长直道小车幽灵拦截！");
+
+            engine.ReservationManager.ReleaseRobotReservations(robot2.Id, new GridPoint(5, 5));
+
+            // 3. 模拟小车 1 抵达拐角点 (5, 1) 并在原地完成自旋转向（车头朝南 0.5pi 停稳）
+            robot1.TeleportForReset(new Pose2D((5 + 0.5f) * 0.55f, (1 + 0.5f) * 0.55f, (float)Math.PI * 0.5f));
+            robot1.Controller.SetPath(path1, initialAuthorizedIndex: 4, startTargetIndex: 4);
+
+            // 再次推进前瞻：因为已在拐角点完成转向对齐，门禁自动放行向下一条直道申请
+            engine.TrafficCoordinator.UpdateLookaheadAuthorizations(
+                engine.Robots,
+                engine.Robots.ToDictionary(r => r.Id, r => r.Controller),
+                engine.ReservationManager,
+                engine.Config,
+                null,
+                dt: 0.1f,
+                simulationTime: 2.0f,
+                logAction: null);
+
+            Assert.IsTrue(robot1.Controller.AuthorizedIndex > 4, "完成转向对齐后，小车必须成功解禁并前瞻预约下一条新直道！");
+            Assert.IsTrue(engine.ReservationManager.ReservedGrids.ContainsKey(new GridPoint(5, 2)), "新直道 (5, 2) 在小车转向完成后正常获得安全预约");
+        }
     }
 }

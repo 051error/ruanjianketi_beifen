@@ -764,7 +764,9 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     if (isMinimized) return;
 
                     int robotCount = snapshot?.Robots?.Count ?? 0;
-                    double displayTime = multiElapsedTime > 0.0 ? multiElapsedTime : (snapshot?.SimulationTime ?? 0f);
+                    double displayTime = mode == SimulationMode.Sorting
+                        ? (snapshot?.SimulationTime ?? 0f)
+                        : (multiElapsedTime > 0.0 ? multiElapsedTime : (snapshot?.SimulationTime ?? 0f));
                     float avgWait = (snapshot?.Robots != null && snapshot.Robots.Count > 0)
                         ? snapshot.Robots.Average(r => r.WaitTimeSeconds)
                         : 0f;

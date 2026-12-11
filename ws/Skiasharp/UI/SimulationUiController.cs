@@ -32,7 +32,9 @@ namespace WarehouseGridSimulation.Skia.UI
         public bool CanExitManualOverride => CurrentMode != SimulationMode.SingleRobot && ManualOverrideRobotId.HasValue;
         public Point? SelectedTarget => _singleRobotPresenter.SelectedTarget;
         public IReadOnlyList<Point> MultiTargets => _multiRobotPresenter.MultiTargets;
-        public double MultiNavigationElapsedSeconds => _multiRobotPresenter.NavElapsedTime;
+        public double MultiNavigationElapsedSeconds => CurrentMode == SimulationMode.Sorting
+            ? (_app.Engine?.SimulationTime ?? 0.0)
+            : _multiRobotPresenter.NavElapsedTime;
         public bool IsMultiNavigating => _multiRobotPresenter.IsMultiNavigating;
         public bool IsNavigationPaused => _multiRobotPresenter.IsNavigatingPaused;
         public int CompletedTaskCount => CurrentMode == SimulationMode.Sorting
@@ -46,7 +48,7 @@ namespace WarehouseGridSimulation.Skia.UI
                 if (CurrentMode == SimulationMode.Sorting)
                 {
                     int completed = CompletedTaskCount;
-                    double elapsed = Math.Max(_multiRobotPresenter.NavElapsedTime, _app.Engine?.SimulationTime ?? 0.0);
+                    double elapsed = _app.Engine?.SimulationTime ?? 0.0;
                     return elapsed >= 3.0 ? (completed * 60.0) / elapsed : 0.0;
                 }
                 return _multiRobotPresenter.TaskEfficiencyPerMinute;
@@ -110,6 +112,11 @@ namespace WarehouseGridSimulation.Skia.UI
         public int? AddRobot()
         {
             // 在空闲网格新增一台机器人并同步多机/分拣目标分配。
+            if (CurrentMode == SimulationMode.Sorting)
+            {
+                return _multiRobotPresenter.AddSortingRobot();
+            }
+
             if (!_app.TryFindFreeGrid(out var freeGrid)) return null;
             int? newId = _app.AddRobot(freeGrid);
             if (newId.HasValue && CurrentMode != SimulationMode.SingleRobot)

@@ -6,9 +6,12 @@ using WarehouseGridSimulation.Core.App;
 using WarehouseGridSimulation.Core.Engine;
 using WarehouseGridSimulation.Core.Geometry;
 using WarehouseGridSimulation.Core.Map;
+using WarehouseGridSimulation.Core.Motion;
 using WarehouseGridSimulation.Core.Robots;
 using WarehouseGridSimulation.Core.Tasks;
 using WarehouseGridSimulation.Core.Traffic;
+using WarehouseGridSimulation.Skia.UI;
+using WarehouseGridSimulation.Skia.UI.Presentation;
 using TaskStatus = WarehouseGridSimulation.Core.Tasks.TaskStatus;
 
 namespace WarehouseGridSimulation.Tests
@@ -548,6 +551,188 @@ namespace WarehouseGridSimulation.Tests
             var snapUpdated = manager.GetSnapshots().First(t => t.TaskId == task2.TaskId);
             Assert.AreEqual(0.8f, snapUpdated.LoadingDurationRequired, 1e-4f, "动态修改应立即更新活跃在途任务所需上货时长");
             Assert.AreEqual(1.5f, snapUpdated.UnloadingDurationRequired, 1e-4f, "动态修改应立即更新活跃在途任务所需卸货时长");
+        }
+
+        [TestMethod]
+        public void Scenario155_DynamicAddedRobotInSortingModeReceivesTasksAndDispatches()
+        {
+            // 验证分拣模式下动态添加的小车能够自适应入驻等待区、装载出站预计算流水线路径并顺利接单派发。
+            var app = new SimulationApp();
+            app.SetBackgroundWorkerEnabled(false);
+            var singleView = new DummySingleView();
+            var multiView = new DummyMultiView();
+            var notifications = new DummyNotificationSink();
+            var controller = new SimulationUiController(app, singleView, multiView, notifications);
+
+            // 1. 进入分拣模式，初始部署 3 台小车
+            controller.SelectMode(SimulationMode.Sorting, 3);
+            Assert.AreEqual(3, app.Robots.Count, "初始应成功部署 3 台分拣小车");
+
+            var router = new WaitingZonePathRouter(app.CurrentMap);
+
+            // 2. 动态新增一台小车
+            int? addedId = controller.AddRobot();
+            Assert.IsNotNull(addedId, "动态添加小车应成功返回唯一编号");
+            Assert.AreEqual(4, app.Robots.Count, "机群小车数量应递增至 4");
+
+            var addedRobot = app.Engine.GetRobot(addedId.Value);
+            Assert.IsNotNull(addedRobot);
+
+            // 3. 验证新增小车落位于等待区，状态为待命且装配了出站固定路径
+            Assert.IsTrue(router.IsInWaitingZone(addedRobot.ConfirmedGrid), "等待区有空位时，新增小车必须优先就地落位在等待区");
+            Assert.IsTrue(addedRobot.IsWaitingForTask, "在等待区落位的小车必须处于等待任务状态");
+            Assert.AreEqual(SortingTaskStatus.MovingToPick, addedRobot.SortingStage, "状态机应为 MovingToPick 排队阶段");
+            Assert.IsFalse(addedRobot.HasCargo, "新增小车必须处于空载状态");
+            Assert.IsTrue(addedRobot.Controller.HasPath, "新增小车必须已装配出站流水线预计算路径");
+            Assert.AreEqual(0, addedRobot.Controller.AuthorizedIndex, "出站路径初始授权必须为 0，小车就绪待命不自旋乱窜");
+            Assert.AreEqual(app.CurrentMap.PickStations.First().Position, addedRobot.Controller.CurrentPath[^1], "路径终点必须直达上货口");
+
+            // 4. 验证当新增小车推进至队首出站格时，分拣协调器能顺利将任务派发给它
+            app.Engine.SortingCoordinator.SetEnabled(true);
+            var exitGrid = router.ExitGrids.First();
+            var pick = router.GetPickStationForExitGrid(exitGrid) ?? app.CurrentMap.PickStations.First();
+            var drop = app.CurrentMap.DropStations.First();
+
+            app.Engine.SortingTaskManager.Reset();
+            app.Engine.SortingTaskManager.Enqueue(pick, drop, CargoType.StandardBox, "TEST-TASK-001", 1, 0.0);
+
+            // 清理其他小车避免队首竞争，验证该新增小车在队首可直接获派任务
+            foreach (var r in app.Engine.Robots.ToList())
+            {
+                if (r.Id != addedId.Value) app.Engine.RemoveRobot(r.Id);
+            }
+
+            var robotAtExit = new SimulatedRobot(addedId.Value, exitGrid, 0f, 0.55f)
+            {
+                IsWaitingForTask = true,
+                SortingStage = SortingTaskStatus.MovingToPick
+            };
+            app.Engine.AddRobot(robotAtExit);
+
+            app.Engine.SortingCoordinator.DispatchQueueHead(app.Engine);
+            var task = app.Engine.SortingTaskManager.GetSnapshots().FirstOrDefault(t => t.AssignedRobotId == addedId.Value);
+            Assert.IsNotNull(task, "队首的新增小车必须能够成功获取分拣任务并接单出站！");
+
+            // 5. 验证当等待区满载时，新增小车降级落位于场外通行道并标记为 MovingToWait 返航待命
+            int tempId = 900;
+            var occupiedWaiting = new HashSet<GridPoint>(app.Robots.Select(r => r.GridPosition));
+            foreach (var wg in router.WaitingGrids)
+            {
+                if (!occupiedWaiting.Contains(wg))
+                {
+                    app.AddRobot(wg, 0f, tempId++);
+                    occupiedWaiting.Add(wg);
+                }
+            }
+
+            int? overflowRobotId = controller.AddRobot();
+            Assert.IsNotNull(overflowRobotId, "等待区满载时依然应能成功添加小车至场外通行道");
+            var overflowRobot = app.Engine.GetRobot(overflowRobotId.Value);
+            Assert.IsNotNull(overflowRobot);
+            Assert.IsFalse(router.IsInWaitingZone(overflowRobot.ConfirmedGrid), "等待区满载时新增小车应位于场外通行道");
+            Assert.AreEqual(SortingTaskStatus.MovingToWait, overflowRobot.SortingStage, "场外小车必须标记为 MovingToWait 返航待命");
+            Assert.IsFalse(overflowRobot.IsWaitingForTask, "场外待命小车不应处于等待任务状态");
+            Assert.IsFalse(app.CurrentMap.Stations.Any(s => s.Position == overflowRobot.ConfirmedGrid), "场外小车绝不能落位在作业工位站点上");
+        }
+
+        [TestMethod]
+        public void Scenario156_AuthorizedProgressRestartsMotionAndWatchdogDoesNotRevokeWhenActive()
+        {
+            // 验证小车在授权终点停稳后，当新授权到达时能正常起步推进，且看门狗计时器刷新不会误撤销刚获得的前方授权。
+            var map = new GridMap(10, 10, 0.55f);
+            var engine = new SimulationEngine(map, new SimulationConfig { FixedDeltaTime = 0.1f, ReservationProgressTimeoutSeconds = 4.0f });
+            var robot = new SimulatedRobot(1, new GridPoint(1, 1), 0f, 0.55f);
+            engine.AddRobot(robot);
+
+            // 构造一条向东直行 5 格的路径
+            var path = new List<GridPoint>
+            {
+                new GridPoint(1, 1),
+                new GridPoint(2, 1),
+                new GridPoint(3, 1),
+                new GridPoint(4, 1),
+                new GridPoint(5, 1)
+            };
+
+            // 1. 初始仅授权至索引 1 (2, 1)
+            robot.Controller.SetPath(path, initialAuthorizedIndex: 1, startTargetIndex: 1);
+            engine.ReservationManager.RegisterRobotInitialGrid(robot.Id, new GridPoint(1, 1));
+            engine.ReservationManager.TryAcquireStepAuthorization(robot.Id, new GridPoint(1, 1), new GridPoint(2, 1), out _);
+
+            // 让小车行驶并到达 (2, 1) 后停稳抱闸
+            for (int i = 0; i < 40; i++)
+            {
+                var cmd = robot.ComputeNextMotionCommand(0.55f, 0.1f);
+                robot.ExecuteCommand(cmd);
+                robot.Step(0.1f, 0.55f);
+            }
+
+            Assert.AreEqual(new GridPoint(2, 1), robot.ConfirmedGrid);
+            Assert.AreEqual(0f, robot.LinearVelocity, 1e-4f, "小车在授权终点应平稳停住");
+            Assert.AreEqual(1, robot.Controller.CurrentTargetIndex);
+            Assert.AreEqual(1, robot.Controller.AuthorizedIndex);
+
+            // 2. 模拟时间推进 5.0 秒 (小车在红灯前静止等待)
+            // 此时 AuthorizedIndex <= CurrentTargetIndex，看门狗不得误动作
+            engine.TrafficCoordinator.MaintainReservationProgressWatchdog(
+                new[] { robot },
+                new Dictionary<int, MotionController> { [robot.Id] = robot.Controller },
+                engine.ReservationManager,
+                engine.Config,
+                null,
+                null,
+                simulationTime: 10.0f,
+                logAction: null);
+
+            Assert.AreEqual(1, robot.Controller.AuthorizedIndex, "未超出当前目标时看门狗严禁撤销授权");
+
+            // 3. 授权更新：推进授权至前方
+            engine.TrafficCoordinator.UpdateLookaheadAuthorizations(
+                new[] { robot },
+                new Dictionary<int, MotionController> { [robot.Id] = robot.Controller },
+                engine.ReservationManager,
+                engine.Config,
+                null,
+                dt: 0.1f,
+                simulationTime: 10.1f,
+                logAction: null);
+
+            Assert.IsTrue(robot.Controller.AuthorizedIndex > 1, "小车应成功取得前方授权扩展");
+            int newAuth = robot.Controller.AuthorizedIndex;
+
+            // 4. 关键验证：看门狗必须已在授权推进时刷新计时器，紧随其后的下一步计算绝不能撤销该新授权！
+            engine.TrafficCoordinator.MaintainReservationProgressWatchdog(
+                new[] { robot },
+                new Dictionary<int, MotionController> { [robot.Id] = robot.Controller },
+                engine.ReservationManager,
+                engine.Config,
+                null,
+                null,
+                simulationTime: 10.2f,
+                logAction: null);
+
+            Assert.AreEqual(newAuth, robot.Controller.AuthorizedIndex, "刚获得新授权时看门狗绝不得立即撤销！");
+
+            // 5. 关键验证：运动控制器必须能够正确切入下一节点并下发非零 Move 指令起步，绝不 station-stall 假死
+            var nextCmd = robot.ComputeNextMotionCommand(0.55f, 0.1f);
+            Assert.AreEqual(RobotCommandType.MoveDistance, nextCmd.Type, "获得新授权后小车必须下发 Move 指令重新开跑！");
+            Assert.IsTrue(nextCmd.Distance > 0.05f, "起跑距离必须大于 0");
+        }
+
+        private sealed class DummySingleView : ISingleRobotView
+        {
+            public void ShowStatus(UiStatus status) { }
+            public void SetNavigationControlsEnabled(bool startNavigationEnabled, bool algorithmSelectionEnabled) { }
+        }
+
+        private sealed class DummyMultiView : IMultiRobotView
+        {
+            public void ShowStatus(UiStatus status) { }
+        }
+
+        private sealed class DummyNotificationSink : IUserNotificationSink
+        {
+            public void Show(UiNotification notification) { }
         }
     }
 }

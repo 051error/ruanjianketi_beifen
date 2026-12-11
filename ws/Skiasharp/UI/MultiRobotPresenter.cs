@@ -416,6 +416,98 @@ namespace WarehouseGridSimulation.Skia.UI
             PublishStatus($"机群: {_app.Robots.Count}台 | 目标: {MultiTargets.Count}个 (就绪待命)", UiStatusTone.Success);
         }
 
+        public int? AddSortingRobot()
+        {
+            // 在分拣模式下动态添加一台机器人：优先入驻等待区空闲格并装配流水线出站路径，若满载则降级部署在普通道路并标为返航待命。
+            var map = _app.CurrentMap;
+            if (map == null || _app.Engine == null) return null;
+
+            var router = GetWaitingRouter();
+            var occupied = new HashSet<GridPoint>(_app.Robots.Select(r => r.GridPosition));
+            GridPoint spawnGrid = default;
+            bool inWaitingZone = false;
+
+            // 1. 优先在等待区寻找空闲格 (按离上货口距离/步长降序排序，优先在各车道队尾填充，维护紧凑队形)
+            if (router != null && router.WaitingGrids.Count > 0)
+            {
+                var availableWaitingGrids = router.WaitingGrids
+                    .Where(g => !occupied.Contains(g))
+                    .OrderByDescending(g => router.GetPrecomputedPathToPick(g)?.Count ?? g.ManhattanDistance(router.PickGrid))
+                    .ToList();
+
+                if (availableWaitingGrids.Count > 0)
+                {
+                    spawnGrid = availableWaitingGrids[0];
+                    inWaitingZone = true;
+                }
+            }
+
+            // 2. 若等待区已满，在普通道路寻找空闲格 (严格排除所有作业站点与障碍物)
+            if (!inWaitingZone)
+            {
+                var prohibited = new HashSet<GridPoint>(map.Stations.Select(s => s.Position));
+                foreach (var obs in map.Obstacles) prohibited.Add(obs);
+
+                int totalCells = map.Width * map.Height;
+                int startOffset = Random.Shared.Next(totalCells);
+                bool found = false;
+                for (int i = 0; i < totalCells; i++)
+                {
+                    int idx = (startOffset + i) % totalCells;
+                    var pt = new GridPoint(idx % map.Width, idx / map.Width);
+                    if (!prohibited.Contains(pt) && !occupied.Contains(pt))
+                    {
+                        spawnGrid = pt;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return null;
+            }
+
+            // 3. 计算初始朝向 (等待区根据出站路径下一跳自动预对齐)
+            float heading = 0f;
+            if (inWaitingZone && router != null)
+            {
+                var path = router.GetPrecomputedPathToPick(spawnGrid);
+                if (path != null && path.Count >= 2)
+                {
+                    var next = path[1];
+                    int dx = next.X - spawnGrid.X;
+                    int dy = next.Y - spawnGrid.Y;
+                    if (dx != 0 || dy != 0) heading = (float)Math.Atan2(dy, dx);
+                }
+            }
+
+            // 4. 将新机器人加入仿真引擎
+            int? newId = _app.AddRobot(spawnGrid, heading);
+            if (!newId.HasValue) return null;
+
+            var robot = _app.Engine.GetRobot(newId.Value);
+            if (robot != null)
+            {
+                robot.HasCargo = false;
+                robot.CurrentTaskId = null;
+                if (inWaitingZone && router != null)
+                {
+                    // 在等待区内：就地进入排队待命状态，一次性装配直达上货工位的预计算出站固定路径 (初始授权为 0)
+                    robot.IsWaitingForTask = true;
+                    robot.SortingStage = SortingTaskStatus.MovingToPick;
+                    var fixedPath = router.GetPrecomputedPathToPick(spawnGrid);
+                    _app.Engine.LoadRobotPathWithCentering(robot.Id, fixedPath, initialAuthorizedIndex: 0, constraint: new NavigationConstraint(NavigationIntent.MoveToPick));
+                }
+                else
+                {
+                    // 在等待区外：标为返航中 (MovingToWait)，自动纳入 UpdateWaitingQueue 轮询调度返航入队
+                    robot.IsWaitingForTask = false;
+                    robot.SortingStage = SortingTaskStatus.MovingToWait;
+                }
+            }
+
+            SyncTargetsWithRobots();
+            return newId;
+        }
+
         public void HandleStartMultiNavigation(IMultiAgentPathPlanner planner, MultiAgentPlanOptions options)
         {
             // 规划并启动当前机群的协同导航。
@@ -1125,7 +1217,7 @@ namespace WarehouseGridSimulation.Skia.UI
         {
             // 实时动态计算全周期平均每分钟完成任务数与分钟级调度作业效率。
             int completed = GetCompletedTasksCount();
-            double elapsed = Math.Max(_navStopwatch.Elapsed.TotalSeconds, _app.Engine?.SimulationTime ?? 0.0);
+            double elapsed = _app.Engine?.SimulationTime ?? _navStopwatch.Elapsed.TotalSeconds;
 
             if (elapsed >= 3.0)
             {

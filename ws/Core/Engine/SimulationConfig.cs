@@ -53,6 +53,11 @@ namespace WarehouseGridSimulation.Core.Engine
         public ThreeGridDelayReleaseMode DelayReleaseMode { get; set; } = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination;
 
         /// <summary>
+        /// 是否启用长直道分段前瞻预约约束 (默认启用，直道小车前瞻预约只到直道尽头拐角点，严格待其到达拐点并完成自旋转向后，才允许向下一段新直道申请通行预约，避免隔空拦截垂直交叉车道)。
+        /// </summary>
+        public bool EnableStraightSegmentLookaheadConstraint { get; set; } = true;
+
+        /// <summary>
         /// 局部死锁自愈无解时，是否允许自动升级触发全局全机群时空协同重规划 (默认禁用，防止运行时自动打断全图正常行驶机群导致碰撞)。
         /// </summary>
         public bool EnableGlobalReplanningOnDeadlock { get; set; } = false;
