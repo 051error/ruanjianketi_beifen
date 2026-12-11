@@ -14,6 +14,7 @@ namespace WarehouseGridSimulation.Core.Map
     /// </summary>
     public class GridMap
     {
+        public string Name { get; set; } = "WarehouseMap";
         public int Width { get; }
         public int Height { get; }
         public float CellSizeMeters { get; }

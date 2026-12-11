@@ -15,10 +15,15 @@ namespace WarehouseGridSimulation.Wes.Models
         public string ErrorMessage { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
+        public DateTime? ArrivedAtPickAt { get; set; }
+        public double? WaitDurationSeconds { get; set; }
 
         public static WesTaskDto FromEntity(WesTask entity)
         {
             if (entity == null) return null;
+            double? waitDuration = entity.ArrivedAtPickAt.HasValue
+                ? Math.Max(0.0, (entity.ArrivedAtPickAt.Value - entity.CreatedAt).TotalSeconds)
+                : null;
             return new WesTaskDto
             {
                 TaskId = entity.TaskId,
@@ -28,7 +33,9 @@ namespace WarehouseGridSimulation.Wes.Models
                 Status = entity.Status.ToString(),
                 ErrorMessage = entity.ErrorMessage,
                 CreatedAt = entity.CreatedAt,
-                UpdatedAt = entity.UpdatedAt
+                UpdatedAt = entity.UpdatedAt,
+                ArrivedAtPickAt = entity.ArrivedAtPickAt,
+                WaitDurationSeconds = waitDuration
             };
         }
     }

@@ -662,7 +662,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
         {
             // 在左上角使用 SkiaSharp 绘制圆角 HUD 视口参数说明卡片。
             float cardWidth = 320f;
-            float cardHeight = isMinimized ? 32f : 116f;
+            float cardHeight = isMinimized ? 32f : 80f;
             hudRect = new SKRect(12f, 12f, 12f + cardWidth, 12f + cardHeight);
             minBtnRect = new SKRect(hudRect.Right - 24f, hudRect.Top + 7f, hudRect.Right - 6f, hudRect.Top + 25f);
 
@@ -687,31 +687,9 @@ namespace WarehouseGridSimulation.Skia.Rendering
 
                 if (isMinimized) return;
 
-                canvas.DrawText($"单格尺寸: {map.CellSizeMeters:F2}m | 机器人离散中心对齐", 20f, 52f, textPaint);
-                canvas.DrawText("视口操作: 鼠标左键拖拽平移 | 滚轮缩放", 20f, 72f, textPaint);
-
-                if (mode == SimulationMode.SingleRobot)
-                {
-                    canvas.DrawText("目标设定: 单击网格可随时设定或更改目标", 20f, 92f, textPaint);
-                    var robot = snapshot?.Robots?.FirstOrDefault();
-                    string fsmDesc = robot?.MotionState switch
-                    {
-                        RobotMotionState.MovingForward => "自动移动中 (正在沿路径行进)",
-                        RobotMotionState.TurningLeft or RobotMotionState.TurningRight => "原地自旋中 (航向对齐调整)",
-                        _ => "闲置待命 (可改参数与点击寻路)"
-                    };
-                    canvas.DrawText($"状态机: {fsmDesc}", 20f, 112f, textPaint);
-                }
-                else if (mode == SimulationMode.Sorting)
-                {
-                    canvas.DrawText("分拣协同: 机器人列表管理、动态增删与状态监控", 20f, 92f, textPaint);
-                    canvas.DrawText("调度监控: 选中列表中机器人查看实时详细状态", 20f, 112f, textPaint);
-                }
-                else
-                {
-                    canvas.DrawText("多机分布: 随机分布在独立网格，无碰撞重叠", 20f, 92f, textPaint);
-                    canvas.DrawText("调度模式: 待命中 (右侧可随选数量与重分布)", 20f, 112f, textPaint);
-                }
+                string mapName = !string.IsNullOrWhiteSpace(map?.Name) ? map.Name : "WarehouseMap";
+                canvas.DrawText($"地图名称: {mapName}", 20f, 52f, textPaint);
+                canvas.DrawText($"栅格尺寸: {map.CellSizeMeters:F2}m", 20f, 70f, textPaint);
             }
         }
 
@@ -734,7 +712,7 @@ namespace WarehouseGridSimulation.Skia.Rendering
         {
             // 在左下角使用 SkiaSharp 绘制机群宏观整体状态或单机精细化状态监测数据表格。
             bool showSingleRobotDetail = (mode == SimulationMode.SingleRobot) || (selectedRobotId.HasValue);
-            float cardWidth = 340f;
+            float cardWidth = 360f;
             int rowCount = showSingleRobotDetail ? 6 : 3;
             float rowH = 22f;
             float cardHeight = isMinimized ? 32f : (36f + rowCount * rowH + 8f);
@@ -762,8 +740,19 @@ namespace WarehouseGridSimulation.Skia.Rendering
                 float tableX = cardX + 8f;
                 float tableY = cardY + 27f;
                 float tableW = cardWidth - 16f;
-                float colKeyW = 62f;
-                float colValW = (tableW - colKeyW * 2f) * 0.5f;
+                float colKey1W, colVal1W, colKey2W;
+                if (!showSingleRobotDetail)
+                {
+                    colKey1W = 68f;
+                    colVal1W = 74f;
+                    colKey2W = 56f;
+                }
+                else
+                {
+                    colKey1W = 64f;
+                    colKey2W = 64f;
+                    colVal1W = (tableW - colKey1W - colKey2W) * 0.5f;
+                }
 
                 string[,] rows;
 
@@ -781,10 +770,12 @@ namespace WarehouseGridSimulation.Skia.Rendering
                         : 0f;
                     int collisionCount = snapshot?.TotalCollisionCount ?? 0;
 
+                    double hourlyRate = taskEfficiency * 60.0;
+                    string capacityStr = $"{taskEfficiency:F1} 件/分 ({hourlyRate:F0} 件/时)";
                     rows = new string[3, 4]
                     {
                         { "机器人数量", $"{robotCount} 台", "运行时间", $"{displayTime:F1} s" },
-                        { "任务完成数", $"{completedTasksCount} 个", "任务效率", $"{taskEfficiency:F1} 个/分" },
+                        { "任务完成数", $"{completedTasksCount} 个", "实时产能", capacityStr },
                         { "平均等待时间", $"{avgWait:F1} s", "碰撞次数", $"{collisionCount} 次" }
                     };
                 }
@@ -931,9 +922,9 @@ namespace WarehouseGridSimulation.Skia.Rendering
                     canvas.DrawLine(tableX, ry, tableX + tableW, ry, gridLinePaint);
 
                     canvas.DrawText(rows[r, 0], tableX + 4f, ry + 15f, keyPaint);
-                    canvas.DrawText(rows[r, 1], tableX + colKeyW + 4f, ry + 15f, valPaint);
-                    canvas.DrawText(rows[r, 2], tableX + colKeyW + colValW + 4f, ry + 15f, keyPaint);
-                    canvas.DrawText(rows[r, 3], tableX + colKeyW * 2 + colValW + 4f, ry + 15f, valPaint);
+                    canvas.DrawText(rows[r, 1], tableX + colKey1W + 4f, ry + 15f, valPaint);
+                    canvas.DrawText(rows[r, 2], tableX + colKey1W + colVal1W + 4f, ry + 15f, keyPaint);
+                    canvas.DrawText(rows[r, 3], tableX + colKey1W + colVal1W + colKey2W + 4f, ry + 15f, valPaint);
                 }
                 canvas.DrawRect(tableX, tableY, tableW, rowH * rowCount, gridLinePaint);
             }

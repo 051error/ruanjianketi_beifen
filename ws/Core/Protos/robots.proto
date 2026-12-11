@@ -36,4 +36,9 @@ message RobotStatusListResponse {
   int32 total_count = 3;                // 机器人总数
   repeated RobotStatusItem robots = 4;  // 机器人列表
   string active_mode = 5;               // 当前 RCS 运行模式
+  float simulation_time = 6;            // 系统运行时间 (秒)
+  int32 completed_tasks_count = 7;      // 任务完成数 (个)
+  float task_efficiency_per_minute = 8; // 实时产能 (件/分)
+  float average_robot_wait_seconds = 9; // 车辆平均避让等待时间 (秒)
+  int32 total_collision_count = 10;     // 累计碰撞次数
 }

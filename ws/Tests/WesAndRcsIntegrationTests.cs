@@ -532,6 +532,16 @@ namespace WarehouseGridSimulation.Tests
             {
                 return Task.FromResult<System.Collections.Generic.IReadOnlyList<RcsStationDto>>(Array.Empty<RcsStationDto>());
             }
+
+            public Task<WarehouseGridSimulation.Wes.Services.Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+            {
+                return Task.FromResult(new WarehouseGridSimulation.Wes.Services.Grpc.WesRobotListResponseDto
+                {
+                    Success = false,
+                    ErrorMessage = "网络连接超时",
+                    Robots = Array.Empty<WarehouseGridSimulation.Wes.Services.Grpc.WesRobotMonitoringDto>()
+                });
+            }
         }
 
         [TestMethod]
@@ -654,6 +664,16 @@ namespace WarehouseGridSimulation.Tests
                 Assert.AreEqual("E2E-TASK-001", rcsTaskInfo.TaskId);
                 Assert.AreEqual("上货区", rcsTaskInfo.Source);
                 Assert.AreEqual("卸货区-1", rcsTaskInfo.Destination);
+
+                // 7. 统一 HTTP 监控端点查询 GET /api/v1/robots
+                var rcsClient = new HttpRcsTaskClient(http);
+                var robotListDto = await rcsClient.GetRobotStatusListAsync();
+                Assert.IsTrue(robotListDto.Success);
+                Assert.AreEqual("Sorting", robotListDto.ActiveMode);
+                Assert.AreEqual(app.Robots.Count, robotListDto.TotalCount);
+                Assert.IsTrue(robotListDto.Robots.Count > 0);
+                Assert.AreEqual(1, robotListDto.Robots[0].Id);
+                Assert.AreEqual(robotListDto.Robots.Count(r => !r.IsInWaitingZone), robotListDto.OnlineRobotsCount, "在线活跃车数必须等于不在等待区的小车数量");
             }
             finally
             {

@@ -93,5 +93,11 @@ namespace WarehouseGridSimulation.Wes.Services.Sockets
         {
             return GetCurrentClient().GetStationsAsync(cancellationToken);
         }
+
+        public Task<Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+        {
+            // 机群状态监控统一使用与业务平行的 HTTP 通道 (端口 5000) 提取
+            return _httpClient.GetRobotStatusListAsync(cancellationToken);
+        }
     }
 }

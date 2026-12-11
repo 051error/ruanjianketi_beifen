@@ -87,6 +87,14 @@ namespace WarehouseGridSimulation.Wes.Services
                     if (queryResult.Success && queryResult.Status.HasValue)
                     {
                         var newStatus = queryResult.Status.Value;
+                        bool updated = false;
+
+                        if (queryResult.HasArrivedAtPick && !task.ArrivedAtPickAt.HasValue)
+                        {
+                            task.ArrivedAtPickAt = DateTime.UtcNow;
+                            updated = true;
+                        }
+
                         if (task.Status != newStatus)
                         {
                             task.Status = newStatus;
@@ -97,9 +105,19 @@ namespace WarehouseGridSimulation.Wes.Services
                             else if (newStatus == WesTaskStatus.Completed)
                             {
                                 task.ErrorMessage = null;
+                                if (!task.ArrivedAtPickAt.HasValue)
+                                {
+                                    task.ArrivedAtPickAt = DateTime.UtcNow;
+                                }
                             }
-                            _repository.Update(task);
+                            updated = true;
                             _logger?.LogInformation("任务 #{TaskId} 状态已更新为 {Status}", task.TaskId, newStatus);
+                        }
+
+                        if (updated)
+                        {
+                            task.UpdatedAt = DateTime.UtcNow;
+                            _repository.Update(task);
                         }
                     }
                     else if (queryResult.IsNetworkError)

@@ -478,7 +478,6 @@ async function toggleContinuousDispatch() {
             const res = await fetch('/api/dispatch/continuous/stop', { method: 'POST' });
             if (res.ok) {
                 isContinuousRunning = false;
-                showFeedback('持续派发模式已停止，RCS 执行完剩余任务后自动待命', true);
             } else {
                 showFeedback('停止持续派发失败', false);
             }
@@ -555,17 +554,78 @@ async function loadRobots() {
 
         if (data.success && data.robots) {
             renderRobots(data.robots, data.activeMode);
+            updateSystemMetrics(data);
             if (tabRobotBadge) {
                 tabRobotBadge.textContent = `${data.totalCount}台`;
             }
             if (robotCountText) {
-                robotCountText.textContent = `共 ${data.totalCount} 台机器人 (当前模式: ${data.activeMode || '未知'})`;
+                robotCountText.textContent = `共 ${data.totalCount} 台机器人 (当前在线: ${data.currentOnlineRobots || 0} 台 | 模式: ${data.activeMode || '未知'})`;
             }
         } else {
-            if (robotCountText) robotCountText.textContent = data.errorMessage || '读取失败';
+            const err = data.errorMessage || '读取失败';
+            if (robotCountText) robotCountText.textContent = err;
+            const updateTimeEl = document.getElementById('metricsUpdateTime');
+            if (updateTimeEl) {
+                updateTimeEl.textContent = `❌ 同步异常: ${err}`;
+                updateTimeEl.style.color = '#dc2626';
+            }
         }
     } catch (err) {
-        if (robotCountText) robotCountText.textContent = `gRPC 通信异常: ${err.message}`;
+        const errMsg = `通信异常: ${err.message}`;
+        if (robotCountText) robotCountText.textContent = errMsg;
+        const updateTimeEl = document.getElementById('metricsUpdateTime');
+        if (updateTimeEl) {
+            updateTimeEl.textContent = `❌ ${errMsg}`;
+            updateTimeEl.style.color = '#dc2626';
+        }
+    }
+}
+
+function updateSystemMetrics(data) {
+    if (!data) return;
+    const setText = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+
+    setText('metricCurrentRobots', data.currentOnlineRobots != null ? data.currentOnlineRobots : 0);
+    setText('metricMaxRobots', data.maxOnlineRobots != null ? data.maxOnlineRobots : 0);
+
+    const avgWait = data.averageTaskWaitDurationSeconds != null ? data.averageTaskWaitDurationSeconds : 0.0;
+    setText('metricAvgTaskWait', avgWait.toFixed(1));
+
+    const simTime = data.simulationTime != null ? data.simulationTime : 0.0;
+    setText('metricSimTime', simTime.toFixed(1));
+
+    setText('metricCompletedTasks', data.completedTasksCount != null ? data.completedTasksCount : 0);
+
+    const eff = data.taskEfficiencyPerMinute != null ? data.taskEfficiencyPerMinute : 0.0;
+    setText('metricEfficiency', eff.toFixed(1));
+    const hourlyRate = (eff * 60).toFixed(0);
+    setText('metricHourlyRate', `${hourlyRate} 件/时`);
+
+    const robotWait = data.averageRobotWaitSeconds != null ? data.averageRobotWaitSeconds : 0.0;
+    setText('metricAvgRobotWait', robotWait.toFixed(1));
+
+    const colCount = data.totalCollisionCount != null ? data.totalCollisionCount : 0;
+    setText('metricCollisionCount', colCount);
+    const colBadge = document.getElementById('metricCollisionBadge');
+    if (colBadge) {
+        if (colCount > 0) {
+            colBadge.className = 'badge-status badge-failed';
+            colBadge.textContent = '异常告警';
+        } else {
+            colBadge.className = 'badge-status badge-completed';
+            colBadge.textContent = '零碰撞安全';
+        }
+    }
+
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString('zh-CN', { hour12: false });
+    const updateTimeEl = document.getElementById('metricsUpdateTime');
+    if (updateTimeEl) {
+        updateTimeEl.style.color = '';
+        updateTimeEl.textContent = `最后同步: ${timeStr}`;
     }
 }
 
@@ -582,7 +642,7 @@ function renderRobots(robots, mode) {
             ? `<span class="tip-tag" style="background:#eff6ff;color:#1d4ed8;font-weight:600;">${escapeHtml(r.currentExternalTaskId)}</span>`
             : '<span style="color:#94a3b8;">-</span>';
         const cargoText = r.hasCargo
-            ? '<span style="color:#16a34a;font-weight:bold;">📦 载货</span>'
+            ? '<span style="color:#16a34a;font-weight:bold;">载货</span>'
             : '<span style="color:#94a3b8;">空载</span>';
         const batteryColor = r.battery > 50 ? '#16a34a' : (r.battery > 20 ? '#d97706' : '#dc2626');
 

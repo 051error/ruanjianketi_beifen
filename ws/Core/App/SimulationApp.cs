@@ -56,11 +56,16 @@ namespace WarehouseGridSimulation.Core.App
             InitializeEngineWithMap(map, data);
         }
 
-        public void LoadMapFromJson(string json)
+        public void LoadMapFromJson(string json, string mapName = null)
         {
             // 使用指定 JSON 地图重新初始化仿真引擎。
-            // json: 地图的 JSON 文本。
+            // json: 地图的 JSON 文本; mapName: 可选的覆盖地图名称。
             var (map, data) = MapLoader.LoadFromJson(json);
+            if (!string.IsNullOrWhiteSpace(mapName))
+            {
+                map.Name = mapName;
+                data.Name = mapName;
+            }
             InitializeEngineWithMap(map, data);
         }
 

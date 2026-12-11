@@ -35,12 +35,14 @@ namespace WarehouseGridSimulation.Wes.Services
         public bool Success { get; set; }
         public string TaskId { get; set; }
         public WesTaskStatus? Status { get; set; }
+        public string InternalStatus { get; set; }
+        public bool HasArrivedAtPick { get; set; }
         public string ErrorMessage { get; set; }
         public bool IsNotFound { get; set; }
         public bool IsNetworkError { get; set; }
 
-        public static RcsTaskQueryResult Found(string taskId, WesTaskStatus status, string errorMessage = null) =>
-            new RcsTaskQueryResult { Success = true, TaskId = taskId, Status = status, ErrorMessage = errorMessage };
+        public static RcsTaskQueryResult Found(string taskId, WesTaskStatus status, string errorMessage = null, string internalStatus = null, bool hasArrivedAtPick = false) =>
+            new RcsTaskQueryResult { Success = true, TaskId = taskId, Status = status, ErrorMessage = errorMessage, InternalStatus = internalStatus, HasArrivedAtPick = hasArrivedAtPick };
 
         public static RcsTaskQueryResult NotFound(string taskId) =>
             new RcsTaskQueryResult { Success = false, TaskId = taskId, IsNotFound = true, ErrorMessage = "RCS 中未找到该任务" };
@@ -70,5 +72,6 @@ namespace WarehouseGridSimulation.Wes.Services
         Task<RcsTaskDispatchResult> DispatchTaskAsync(RcsTaskDispatchRequest request, CancellationToken cancellationToken = default);
         Task<RcsTaskQueryResult> QueryTaskStatusAsync(string taskId, CancellationToken cancellationToken = default);
         Task<System.Collections.Generic.IReadOnlyList<RcsStationDto>> GetStationsAsync(CancellationToken cancellationToken = default);
+        Task<Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default);
     }
 }

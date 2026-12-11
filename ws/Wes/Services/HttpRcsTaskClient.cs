@@ -16,6 +16,7 @@ namespace WarehouseGridSimulation.Wes.Services
         public string Source { get; set; }
         public string Destination { get; set; }
         public string Status { get; set; }
+        public string InternalStatus { get; set; }
         public string FailureReason { get; set; }
         public int? AssignedRobotId { get; set; }
     }
@@ -115,7 +116,14 @@ namespace WarehouseGridSimulation.Wes.Services
                 }
 
                 var status = ParseRcsStatus(dto.Status);
-                return RcsTaskQueryResult.Found(dto.TaskId, status, dto.FailureReason);
+                string internalStatus = dto.InternalStatus ?? string.Empty;
+                bool hasArrivedAtPick = false;
+                string lowerInternal = internalStatus.ToLowerInvariant();
+                if (lowerInternal is "loading" or "movingtodrop" or "unloading" or "completed" || status == WesTaskStatus.Completed)
+                {
+                    hasArrivedAtPick = true;
+                }
+                return RcsTaskQueryResult.Found(dto.TaskId, status, dto.FailureReason, dto.InternalStatus, hasArrivedAtPick);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -140,6 +148,40 @@ namespace WarehouseGridSimulation.Wes.Services
             }
             catch { }
             return Array.Empty<RcsStationDto>();
+        }
+
+        public async Task<Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                using var response = await _httpClient.GetAsync("api/v1/robots", cancellationToken).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    var result = await response.Content.ReadFromJsonAsync<Grpc.WesRobotListResponseDto>(JsonOptions, cancellationToken).ConfigureAwait(false);
+                    if (result != null) return result;
+                }
+
+                string errContent = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                return new Grpc.WesRobotListResponseDto
+                {
+                    Success = false,
+                    ErrorMessage = $"RCS 响应非正常状态码 {(int)response.StatusCode}: {errContent}",
+                    Robots = Array.Empty<Grpc.WesRobotMonitoringDto>()
+                };
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new Grpc.WesRobotListResponseDto
+                {
+                    Success = false,
+                    ErrorMessage = $"HTTP 监控请求失败: {ex.Message}",
+                    Robots = Array.Empty<Grpc.WesRobotMonitoringDto>()
+                };
+            }
         }
 
         private static WesTaskStatus ParseRcsStatus(string statusText)

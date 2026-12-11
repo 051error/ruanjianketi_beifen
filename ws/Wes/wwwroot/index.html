@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WES 仓储搬运任务协同终端</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20261211_04">
 </head>
 <body>
     <div class="app-container">
@@ -40,7 +40,7 @@
                         <span class="subtext" id="stationCountText">地图站点载入中...</span>
                     </div>
                     <div>
-                        <button type="button" class="btn btn-sm btn-secondary" onclick="loadStations(true)">🔄 同步地图站点</button>
+                        <button type="button" class="btn btn-sm btn-secondary" onclick="loadStations(true)">同步地图站点</button>
                     </div>
                 </div>
                 <form id="createTaskForm" class="task-form">
@@ -106,6 +106,88 @@
                 </form>
             </section>
 
+            <!-- 实时状态监控看板 (独立置顶于任务看板与机器人看板上方，设计语言与下方业务表格完全统一) -->
+            <section class="card system-metrics-card">
+                <div class="card-header space-between" style="margin-bottom: 14px;">
+                    <div>
+                        <h2>实时状态监控看板</h2>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 12px;">
+                        <span class="subtext" id="metricsUpdateTime">同步中...</span>
+                    </div>
+                </div>
+                <div class="table-container">
+                    <table class="task-table metrics-summary-table">
+                        <thead>
+                            <tr>
+                                <th style="width: 20%;">机群与任务指标</th>
+                                <th style="width: 30%;">实时监测值</th>
+                                <th style="width: 20%;">系统与效能指标</th>
+                                <th style="width: 30%;">实时监测值</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>当前在线机器人</td>
+                                <td>
+                                    <strong id="metricCurrentRobots" class="metric-strong">0</strong>
+                                    <span class="metric-unit-text">台</span>
+                                    <span class="badge-status badge-running" style="margin-left: 8px;">在线活跃</span>
+                                </td>
+                                <td>系统运行时间</td>
+                                <td>
+                                    <strong id="metricSimTime" class="metric-strong">0.0</strong>
+                                    <span class="metric-unit-text">s</span>
+                                    <span class="tip-tag" style="margin-left: 8px;">物理时钟</span>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td>最大同时在线机器人</td>
+                                <td>
+                                    <strong id="metricMaxRobots" class="metric-strong">0</strong>
+                                    <span class="metric-unit-text">台</span>
+                                    <span class="tip-tag" style="margin-left: 8px;">历史峰值</span>
+                                </td>
+                                <td>任务完成数</td>
+                                <td>
+                                    <strong id="metricCompletedTasks" class="metric-strong" style="color: #15803d;">0</strong>
+                                    <span class="metric-unit-text">个</span>
+                                    <span class="badge-status badge-completed" style="margin-left: 8px;">累计出库</span>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td>平均任务等待时间</td>
+                                <td>
+                                    <strong id="metricAvgTaskWait" class="metric-strong" style="color: #1d4ed8;">0.0</strong>
+                                    <span class="metric-unit-text">s</span>
+                                    <span class="tip-tag" style="margin-left: 8px;">下发至到达上货区</span>
+                                </td>
+                                <td>实时产能效率</td>
+                                <td>
+                                    <strong id="metricEfficiency" class="metric-strong" style="color: #1d4ed8;">0.0</strong>
+                                    <span class="metric-unit-text">件/分</span>
+                                    <span class="tip-tag" style="margin-left: 8px;" id="metricHourlyRate">0 件/时</span>
+                                </td>
+                            </tr>
+                            <tr>
+                                <td>车辆平均等待时间</td>
+                                <td>
+                                    <strong id="metricAvgRobotWait" class="metric-strong">0.0</strong>
+                                    <span class="metric-unit-text">s</span>
+                                    <span class="tip-tag" style="margin-left: 8px;">交通闭塞受阻</span>
+                                </td>
+                                <td>累计碰撞次数</td>
+                                <td>
+                                    <strong id="metricCollisionCount" class="metric-strong" style="color: #b91c1c;">0</strong>
+                                    <span class="metric-unit-text">次</span>
+                                    <span id="metricCollisionBadge" class="badge-status badge-completed" style="margin-left: 8px;">零碰撞安全</span>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
             <!-- 业务多看板容器 (Tab 选项卡切换，标准小规格按钮，充裕行距) -->
             <section class="card monitoring-card">
                 <div class="monitoring-tabs-header">
@@ -114,7 +196,7 @@
                             任务监控看板
                         </button>
                         <button type="button" class="btn btn-sm btn-secondary" id="tabBtnRobots" onclick="switchMonitorTab('robots')">
-                            分拣机群实时监控看板
+                            机器人监控看板
                         </button>
                     </div>
 
@@ -185,7 +267,7 @@
                             </thead>
                             <tbody id="robotTableBody">
                                 <tr>
-                                    <td colspan="9" class="empty-cell">正在通过 gRPC 读取机器人状态...</td>
+                                    <td colspan="9" class="empty-cell">正在读取机器人状态...</td>
                                 </tr>
                             </tbody>
                         </table>
@@ -195,6 +277,6 @@
         </main>
     </div>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=20261211_04"></script>
 </body>
 </html>

@@ -116,6 +116,10 @@ namespace WarehouseGridSimulation.Core.Map
             }
 
             var map = new GridMap(data.Width, data.Height, data.CellSizeMeters);
+            if (!string.IsNullOrWhiteSpace(data.Name))
+            {
+                map.Name = data.Name;
+            }
             if (data.Obstacles != null)
             {
                 foreach (var obs in data.Obstacles)
@@ -147,7 +151,14 @@ namespace WarehouseGridSimulation.Core.Map
                 throw new FileNotFoundException($"找不到地图配置文件: {filePath}");
 
             string json = File.ReadAllText(filePath);
-            return LoadFromJson(json);
+            var result = LoadFromJson(json);
+            string fileTitle = Path.GetFileNameWithoutExtension(filePath);
+            if (!string.IsNullOrWhiteSpace(fileTitle))
+            {
+                result.Map.Name = fileTitle;
+                result.Data.Name = fileTitle;
+            }
+            return result;
         }
 
         /// <summary>

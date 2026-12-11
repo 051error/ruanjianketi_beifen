@@ -85,6 +85,11 @@ namespace WarehouseGridSimulation.Wes.Services.Grpc
                     TimestampMs = rpcResponse.TimestampMs,
                     TotalCount = rpcResponse.TotalCount,
                     ActiveMode = rpcResponse.ActiveMode,
+                    SimulationTime = rpcResponse.SimulationTime,
+                    CompletedTasksCount = rpcResponse.CompletedTasksCount,
+                    TaskEfficiencyPerMinute = rpcResponse.TaskEfficiencyPerMinute,
+                    AverageRobotWaitSeconds = rpcResponse.AverageRobotWaitSeconds,
+                    TotalCollisionCount = rpcResponse.TotalCollisionCount,
                     Robots = list
                 };
             }

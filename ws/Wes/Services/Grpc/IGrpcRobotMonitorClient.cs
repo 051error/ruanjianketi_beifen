@@ -19,6 +19,7 @@ namespace WarehouseGridSimulation.Wes.Services.Grpc
         public string CurrentExternalTaskId { get; set; }
         public string TargetText { get; set; }
         public float LinearSpeed { get; set; }
+        public bool IsInWaitingZone { get; set; }
     }
 
     public class WesRobotListResponseDto
@@ -26,8 +27,14 @@ namespace WarehouseGridSimulation.Wes.Services.Grpc
         public bool Success { get; set; }
         public string ErrorMessage { get; set; }
         public int TotalCount { get; set; }
+        public int OnlineRobotsCount { get; set; }
         public string ActiveMode { get; set; }
         public long TimestampMs { get; set; }
+        public float SimulationTime { get; set; }
+        public int CompletedTasksCount { get; set; }
+        public float TaskEfficiencyPerMinute { get; set; }
+        public float AverageRobotWaitSeconds { get; set; }
+        public int TotalCollisionCount { get; set; }
         public IReadOnlyList<WesRobotMonitoringDto> Robots { get; set; }
     }
 

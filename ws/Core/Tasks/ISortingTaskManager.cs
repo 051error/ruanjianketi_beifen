@@ -62,6 +62,21 @@ namespace WarehouseGridSimulation.Core.Tasks
         void TickStationDwell(float dt, SimulatedRobot robot, double now);
 
         /// <summary>
+        /// 默认上货作业所需时长 (秒)。
+        /// </summary>
+        float DefaultLoadingDuration { get; }
+
+        /// <summary>
+        /// 默认卸货作业所需时长 (秒)。
+        /// </summary>
+        float DefaultUnloadingDuration { get; }
+
+        /// <summary>
+        /// 动态设置工位作业时间 (秒)，支持上货与卸货时间独立不同，并同步更新当前在途活跃任务。
+        /// </summary>
+        void SetStationDurations(float loadingSeconds, float unloadingSeconds);
+
+        /// <summary>
         /// 检测小车是否已脱离原上货或卸货工位栅格，并在确认离开后安全释放工位锁。
         /// </summary>
         void CheckStationExitAndReleaseLock(SimulatedRobot robot);

@@ -26,17 +26,30 @@ namespace WarehouseGridSimulation.Skia.Http
         public override Task<RobotStatusListResponse> GetRobotStatusList(GetRobotStatusListRequest request, ServerCallContext context)
         {
             var robots = _app.Robots;
+            var snapshot = _app.CurrentSnapshot;
+
+            var sortingSnapshots = _app.CurrentMode == SimulationMode.Sorting
+                ? _app.SortingTaskManager?.GetSnapshots()
+                : null;
+
+            int completedCount = sortingSnapshots?.Count(s => s.Status == SortingTaskStatus.Completed) ?? 0;
+            float simTime = snapshot?.SimulationTime ?? 0f;
+            float efficiency = simTime >= 3.0f ? (float)((completedCount * 60.0) / simTime) : 0f;
+            float avgWait = (robots.Count > 0) ? robots.Average(r => r.WaitTimeSeconds) : 0f;
+            int collisionCount = snapshot?.TotalCollisionCount ?? 0;
+
             var response = new RobotStatusListResponse
             {
                 Success = true,
                 TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 TotalCount = robots.Count,
-                ActiveMode = _app.CurrentMode.ToString()
+                ActiveMode = _app.CurrentMode.ToString(),
+                SimulationTime = simTime,
+                CompletedTasksCount = completedCount,
+                TaskEfficiencyPerMinute = efficiency,
+                AverageRobotWaitSeconds = avgWait,
+                TotalCollisionCount = collisionCount
             };
-
-            var sortingSnapshots = _app.CurrentMode == SimulationMode.Sorting
-                ? _app.SortingTaskManager?.GetSnapshots()
-                : null;
 
             foreach (var r in robots)
             {
@@ -51,8 +64,8 @@ namespace WarehouseGridSimulation.Skia.Http
                     Battery = r.BatteryPercentage,
                     HasCargo = r.HasCargo,
                     LinearSpeed = r.LinearVelocity,
-                    StatusText = GetRobotStatusText(r, sortingSnapshots),
-                    TargetText = GetRobotTargetText(r, sortingSnapshots)
+                    StatusText = RcsRobotMonitoringHelper.GetRobotStatusText(r, sortingSnapshots),
+                    TargetText = RcsRobotMonitoringHelper.GetRobotTargetText(r, sortingSnapshots)
                 };
 
                 if (sortingSnapshots != null)
@@ -71,67 +84,6 @@ namespace WarehouseGridSimulation.Skia.Http
             }
 
             return Task.FromResult(response);
-        }
-
-        private static string GetRobotStatusText(RobotSnapshot r, IReadOnlyList<SortingTaskSnapshot> sortingSnapshots)
-        {
-            if (r == null) return "-";
-            if (r.IsManualOverrideActive) return "人工控制";
-            if (r.IsManualExitAwaitingConfirmation) return "退出归正";
-            if (r.IsAwaitingAuthorization) return "等待避让";
-
-            if (sortingSnapshots != null)
-            {
-                var task = sortingSnapshots.FirstOrDefault(s => s.AssignedRobotId == r.Id &&
-                    s.Status != SortingTaskStatus.Completed &&
-                    s.Status != SortingTaskStatus.Failed);
-                if (task != null)
-                {
-                    if (task.Status == SortingTaskStatus.Loading) return "装货中";
-                    if (task.Status == SortingTaskStatus.Unloading) return "卸货中";
-                    if (task.Status == SortingTaskStatus.MovingToPick) return "前往上货";
-                    if (task.Status == SortingTaskStatus.MovingToDrop) return "前往卸货";
-                }
-            }
-
-            if (r.HasPath && !r.IsPathCompleted) return "作业行进中";
-            if (r.IsWaitingForTask) return "等待任务";
-            return "空闲待命";
-        }
-
-        private static string GetRobotTargetText(RobotSnapshot r, IReadOnlyList<SortingTaskSnapshot> sortingSnapshots)
-        {
-            if (sortingSnapshots != null)
-            {
-                var task = sortingSnapshots.FirstOrDefault(s => s.AssignedRobotId == r.Id &&
-                    s.Status != SortingTaskStatus.Completed &&
-                    s.Status != SortingTaskStatus.Failed);
-                if (task != null)
-                {
-                    if (r.HasCargo || task.Status == SortingTaskStatus.MovingToDrop || task.Status == SortingTaskStatus.Unloading)
-                    {
-                        return $"{task.DropStationName ?? "卸货"}({task.DropPosition.X},{task.DropPosition.Y})";
-                    }
-                    return $"{task.PickStationName ?? "上货"}({task.PickPosition.X},{task.PickPosition.Y})";
-                }
-                if (r.SortingStage == SortingTaskStatus.MovingToWait)
-                {
-                    var dest = (r.CurrentPath != null && r.CurrentPath.Count > 0)
-                        ? r.CurrentPath[^1]
-                        : r.PendingReturnTarget;
-                    if (dest.HasValue)
-                    {
-                        return $"返航({dest.Value.X},{dest.Value.Y})";
-                    }
-                    return "返航中";
-                }
-            }
-
-            if (r.TargetGrid.HasValue)
-            {
-                return $"目标({r.TargetGrid.Value.X},{r.TargetGrid.Value.Y})";
-            }
-            return "-";
         }
     }
 }

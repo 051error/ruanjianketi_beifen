@@ -85,5 +85,36 @@ namespace WarehouseGridSimulation.Wes.Services
             };
             return Task.FromResult<System.Collections.Generic.IReadOnlyList<RcsStationDto>>(defaultStations);
         }
+
+        public Task<Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new Grpc.WesRobotListResponseDto
+            {
+                Success = true,
+                TotalCount = 1,
+                ActiveMode = "MockSorting",
+                SimulationTime = 10.0f,
+                CompletedTasksCount = 0,
+                TaskEfficiencyPerMinute = 0.0f,
+                AverageRobotWaitSeconds = 0.0f,
+                TotalCollisionCount = 0,
+                Robots = new[]
+                {
+                    new Grpc.WesRobotMonitoringDto
+                    {
+                        Id = 1,
+                        StatusText = "空闲待命",
+                        GridX = 15,
+                        GridY = 25,
+                        WorldX = 8.52f,
+                        WorldY = 14.02f,
+                        Heading = 0.0f,
+                        Battery = 100.0f,
+                        LinearSpeed = 0.0f,
+                        TargetText = "-"
+                    }
+                }
+            });
+        }
     }
 }

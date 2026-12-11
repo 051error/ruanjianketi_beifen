@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -111,11 +112,132 @@ namespace WarehouseGridSimulation.Wes
                 return Results.Ok(new { success = true, isRunning = false, dispatchedCount = dispatchService.DispatchedCount });
             });
 
-            // API 路由
-            app.MapGet("/api/robots", async (IGrpcRobotMonitorClient grpcClient) =>
+            int maxOnlineRobots = 0;
+            object metricsLock = new object();
+
+            // API 路由: 机器人与全系统实时监控指标 (优先采用与业务一致的 HTTP/5000 端口通信，gRPC 保底双轨容错)
+            app.MapGet("/api/robots", async (IRcsTaskClient rcsClient, IGrpcRobotMonitorClient grpcClient, IWesTaskRepository taskRepo) =>
             {
-                var result = await grpcClient.GetRobotStatusListAsync();
-                return Results.Ok(result);
+                var result = await rcsClient.GetRobotStatusListAsync();
+                if ((result == null || !result.Success) && grpcClient != null)
+                {
+                    try
+                    {
+                        var grpcResult = await grpcClient.GetRobotStatusListAsync();
+                        if (grpcResult != null && grpcResult.Success)
+                        {
+                            result = grpcResult;
+                        }
+                    }
+                    catch { }
+                }
+
+                int currentOnline = 0;
+                if (result?.Success == true)
+                {
+                    if (result.Robots != null && result.Robots.Count > 0)
+                    {
+                        currentOnline = result.Robots.Count(r => !r.IsInWaitingZone);
+                    }
+                    else
+                    {
+                        currentOnline = result.OnlineRobotsCount;
+                    }
+                }
+                lock (metricsLock)
+                {
+                    if (currentOnline > maxOnlineRobots)
+                    {
+                        maxOnlineRobots = currentOnline;
+                    }
+                }
+
+                var allTasks = taskRepo.GetAll();
+                var arrivedTasks = allTasks.Where(t => t.ArrivedAtPickAt.HasValue).ToList();
+                double avgWaitSeconds = arrivedTasks.Count > 0
+                    ? arrivedTasks.Average(t => (t.ArrivedAtPickAt.Value - t.CreatedAt).TotalSeconds)
+                    : 0.0;
+
+                return Results.Ok(new
+                {
+                    success = result?.Success ?? false,
+                    errorMessage = result?.ErrorMessage,
+                    totalCount = result?.TotalCount ?? 0,
+                    activeMode = result?.ActiveMode,
+                    timestampMs = result?.TimestampMs ?? 0,
+                    robots = result?.Robots ?? (IReadOnlyList<WarehouseGridSimulation.Wes.Services.Grpc.WesRobotMonitoringDto>)Array.Empty<WarehouseGridSimulation.Wes.Services.Grpc.WesRobotMonitoringDto>(),
+
+                    // RCS 实时状态监控指标
+                    simulationTime = result?.SimulationTime ?? 0f,
+                    completedTasksCount = result?.CompletedTasksCount ?? 0,
+                    taskEfficiencyPerMinute = result?.TaskEfficiencyPerMinute ?? 0f,
+                    averageRobotWaitSeconds = result?.AverageRobotWaitSeconds ?? 0f,
+                    totalCollisionCount = result?.TotalCollisionCount ?? 0,
+
+                    // WES 统计指标
+                    currentOnlineRobots = currentOnline,
+                    maxOnlineRobots = maxOnlineRobots,
+                    averageTaskWaitDurationSeconds = avgWaitSeconds,
+                    arrivedTaskCount = arrivedTasks.Count
+                });
+            });
+
+            app.MapGet("/api/system/status", async (IRcsTaskClient rcsClient, IGrpcRobotMonitorClient grpcClient, IWesTaskRepository taskRepo) =>
+            {
+                var result = await rcsClient.GetRobotStatusListAsync();
+                if ((result == null || !result.Success) && grpcClient != null)
+                {
+                    try
+                    {
+                        var grpcResult = await grpcClient.GetRobotStatusListAsync();
+                        if (grpcResult != null && grpcResult.Success)
+                        {
+                            result = grpcResult;
+                        }
+                    }
+                    catch { }
+                }
+
+                int currentOnline = 0;
+                if (result?.Success == true)
+                {
+                    if (result.Robots != null && result.Robots.Count > 0)
+                    {
+                        currentOnline = result.Robots.Count(r => !r.IsInWaitingZone);
+                    }
+                    else
+                    {
+                        currentOnline = result.OnlineRobotsCount;
+                    }
+                }
+                lock (metricsLock)
+                {
+                    if (currentOnline > maxOnlineRobots)
+                    {
+                        maxOnlineRobots = currentOnline;
+                    }
+                }
+
+                var allTasks = taskRepo.GetAll();
+                var arrivedTasks = allTasks.Where(t => t.ArrivedAtPickAt.HasValue).ToList();
+                double avgWaitSeconds = arrivedTasks.Count > 0
+                    ? arrivedTasks.Average(t => (t.ArrivedAtPickAt.Value - t.CreatedAt).TotalSeconds)
+                    : 0.0;
+
+                return Results.Ok(new
+                {
+                    success = result?.Success ?? false,
+                    activeMode = result?.ActiveMode,
+                    simulationTime = result?.SimulationTime ?? 0f,
+                    completedTasksCount = result?.CompletedTasksCount ?? 0,
+                    taskEfficiencyPerMinute = result?.TaskEfficiencyPerMinute ?? 0f,
+                    averageRobotWaitSeconds = result?.AverageRobotWaitSeconds ?? 0f,
+                    totalCollisionCount = result?.TotalCollisionCount ?? 0,
+                    currentOnlineRobots = currentOnline,
+                    maxOnlineRobots = maxOnlineRobots,
+                    averageTaskWaitDurationSeconds = avgWaitSeconds,
+                    arrivedTaskCount = arrivedTasks.Count
+                });
             });
 
             app.MapGet("/api/stations", async (IRcsTaskClient rcsClient) =>

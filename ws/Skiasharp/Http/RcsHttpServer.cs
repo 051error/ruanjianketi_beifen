@@ -160,6 +160,13 @@ namespace WarehouseGridSimulation.Skia.Http
                 return Results.Ok(stations);
             });
 
+            // 4. 查询全机群实时状态与系统效能指标接口：GET /api/v1/robots
+            webApp.MapGet("/api/v1/robots", () =>
+            {
+                var response = RcsRobotMonitoringHelper.BuildStatusResponse(_app);
+                return Results.Ok(response);
+            });
+
             _host = webApp;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
             _app.Engine?.Log($"[RCS HTTP 服务] 已在 http://localhost:{_port} 启动监听");

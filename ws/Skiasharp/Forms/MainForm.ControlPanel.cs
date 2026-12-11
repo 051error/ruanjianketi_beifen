@@ -80,6 +80,8 @@ namespace WarehouseGridSimulation.Skia.Forms
         private NumericUpDown _numSortingWhcaK;
         private Panel _pnlSortingEcbsParams;
         private NumericUpDown _numSortingEcbsW;
+        private NumericUpDown _numSortingLoadingTime;
+        private NumericUpDown _numSortingUnloadingTime;
         private Button _btnSortingRandomize;
         private CheckBox _chkSortingShowTargetLines;
         private CheckBox _chkSortingEndlessMode;
@@ -916,6 +918,55 @@ namespace WarehouseGridSimulation.Skia.Forms
             _numSortingWhcaK.Increment = 2;
             _pnlSortingWhcaParams.Controls.Add(_numSortingWhcaK);
             _tabSortingDispatch.Controls.Add(_pnlSortingWhcaParams);
+            y += 28;
+
+            _tabSortingDispatch.Controls.Add(CreateHorizontalSeparator(y, 290, 6));
+            y += 8;
+
+            // 工位作业时间调整组件 (双列紧凑并排)
+            Panel pnlStationDurations = new Panel();
+            pnlStationDurations.Location = new Point(6, y);
+            pnlStationDurations.Size = new Size(290, 24);
+
+            Label lblLoading = new Label();
+            lblLoading.Text = "上货(s):";
+            lblLoading.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblLoading.Location = new Point(0, 2);
+            lblLoading.Size = new Size(54, 20);
+            pnlStationDurations.Controls.Add(lblLoading);
+
+            _numSortingLoadingTime = new NumericUpDown();
+            _numSortingLoadingTime.Location = new Point(55, 0);
+            _numSortingLoadingTime.Size = new Size(82, 22);
+            _numSortingLoadingTime.Font = new Font("Microsoft YaHei", 8.5f);
+            _numSortingLoadingTime.DecimalPlaces = 1;
+            _numSortingLoadingTime.Minimum = 0.0m;
+            _numSortingLoadingTime.Maximum = 60.0m;
+            _numSortingLoadingTime.Value = 2.0m;
+            _numSortingLoadingTime.Increment = 0.5m;
+            _numSortingLoadingTime.ValueChanged += OnSortingStationDurationsChanged;
+            pnlStationDurations.Controls.Add(_numSortingLoadingTime);
+
+            Label lblUnloading = new Label();
+            lblUnloading.Text = "卸货(s):";
+            lblUnloading.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblUnloading.Location = new Point(148, 2);
+            lblUnloading.Size = new Size(54, 20);
+            pnlStationDurations.Controls.Add(lblUnloading);
+
+            _numSortingUnloadingTime = new NumericUpDown();
+            _numSortingUnloadingTime.Location = new Point(203, 0);
+            _numSortingUnloadingTime.Size = new Size(82, 22);
+            _numSortingUnloadingTime.Font = new Font("Microsoft YaHei", 8.5f);
+            _numSortingUnloadingTime.DecimalPlaces = 1;
+            _numSortingUnloadingTime.Minimum = 0.0m;
+            _numSortingUnloadingTime.Maximum = 60.0m;
+            _numSortingUnloadingTime.Value = 2.0m;
+            _numSortingUnloadingTime.Increment = 0.5m;
+            _numSortingUnloadingTime.ValueChanged += OnSortingStationDurationsChanged;
+            pnlStationDurations.Controls.Add(_numSortingUnloadingTime);
+
+            _tabSortingDispatch.Controls.Add(pnlStationDurations);
             y += 28;
 
             _btnSortingConfirmManual = new Button();

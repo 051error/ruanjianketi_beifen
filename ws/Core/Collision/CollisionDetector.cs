@@ -270,7 +270,7 @@ namespace WarehouseGridSimulation.Core.Collision
                                 r2.Id,
                                 null,
                                 r1.Position,
-                                $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 发生车身碰撞 (中心距 {currentDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
+                                $"机器人 #{r1.Id}[({r1.Position.X:F2}m,{r1.Position.Y:F2}m) @ {r1.ConfirmedGrid}] 与 机器人 #{r2.Id}[({r2.Position.X:F2}m,{r2.Position.Y:F2}m) @ {r2.ConfirmedGrid}] 发生车身碰撞 (中心距 {currentDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
                         }
                         else
                         {
@@ -302,7 +302,7 @@ namespace WarehouseGridSimulation.Core.Collision
                                         r2.Id,
                                         null,
                                         r1.Position,
-                                        $"机器人 #{r1.Id} 与 机器人 #{r2.Id} 在步长内发生扫掠交错碰撞 (中点距 {midDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
+                                        $"机器人 #{r1.Id}[({r1.Position.X:F2}m,{r1.Position.Y:F2}m) @ {r1.ConfirmedGrid}] 与 机器人 #{r2.Id}[({r2.Position.X:F2}m,{r2.Position.Y:F2}m) @ {r2.ConfirmedGrid}] 在步长内发生扫掠交错碰撞 (中点距 {midDist:F3}m < 安全阈值 {combinedRadius:F3}m)"));
                                 }
                             }
                         }

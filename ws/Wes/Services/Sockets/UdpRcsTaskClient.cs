@@ -146,7 +146,8 @@ namespace WarehouseGridSimulation.Wes.Services.Sockets
                 }
 
                 var status = ParseStatus(ack.Status);
-                return RcsTaskQueryResult.Found(ack.TaskId, status, ack.FailureReason);
+                bool hasArrived = (ack.InternalStatus != null && ack.InternalStatus.ToLowerInvariant() is "loading" or "movingtodrop" or "unloading" or "completed") || status == WesTaskStatus.Completed;
+                return RcsTaskQueryResult.Found(ack.TaskId, status, ack.FailureReason, ack.InternalStatus, hasArrived);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -182,6 +183,16 @@ namespace WarehouseGridSimulation.Wes.Services.Sockets
             }
             catch { }
             return Array.Empty<RcsStationDto>();
+        }
+
+        public Task<Grpc.WesRobotListResponseDto> GetRobotStatusListAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new Grpc.WesRobotListResponseDto
+            {
+                Success = false,
+                ErrorMessage = "UDP 客户端请通过 HTTP 统一监控通道读取状态",
+                Robots = Array.Empty<Grpc.WesRobotMonitoringDto>()
+            });
         }
 
         private static WesTaskStatus ParseStatus(string statusText)

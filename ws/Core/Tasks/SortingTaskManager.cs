@@ -30,6 +30,27 @@ namespace WarehouseGridSimulation.Core.Tasks
 
         public StationOccupancyLockManager LockManager => _lockManager;
 
+        public float DefaultLoadingDuration { get; private set; } = 2.0f;
+        public float DefaultUnloadingDuration { get; private set; } = 2.0f;
+
+        public void SetStationDurations(float loadingSeconds, float unloadingSeconds)
+        {
+            lock (_sync)
+            {
+                DefaultLoadingDuration = Math.Max(0.0f, loadingSeconds);
+                DefaultUnloadingDuration = Math.Max(0.0f, unloadingSeconds);
+
+                foreach (var task in _tasks.Values)
+                {
+                    if (task.Status != SortingTaskStatus.Completed && task.Status != SortingTaskStatus.Failed)
+                    {
+                        task.LoadingDurationRequired = DefaultLoadingDuration;
+                        task.UnloadingDurationRequired = DefaultUnloadingDuration;
+                    }
+                }
+            }
+        }
+
         public IReadOnlyList<SortingTaskSnapshot> GetSnapshots()
         {
             // 获取任务池当前所有任务的只读不可变快照。
@@ -51,7 +72,11 @@ namespace WarehouseGridSimulation.Core.Tasks
 
             lock (_sync)
             {
-                var task = new SortingTask(_nextTaskId++, pickStation, dropStation, cargo, cargoCode, priority, now);
+                var task = new SortingTask(_nextTaskId++, pickStation, dropStation, cargo, cargoCode, priority, now)
+                {
+                    LoadingDurationRequired = DefaultLoadingDuration,
+                    UnloadingDurationRequired = DefaultUnloadingDuration
+                };
                 _tasks[task.TaskId] = task;
                 if (!string.IsNullOrWhiteSpace(task.ExternalTaskId))
                 {
@@ -103,7 +128,11 @@ namespace WarehouseGridSimulation.Core.Tasks
                     externalTaskId,
                     actualPriority,
                     now,
-                    externalTaskId);
+                    externalTaskId)
+                {
+                    LoadingDurationRequired = DefaultLoadingDuration,
+                    UnloadingDurationRequired = DefaultUnloadingDuration
+                };
 
                 _tasks[newTask.TaskId] = newTask;
                 if (!string.IsNullOrWhiteSpace(newTask.ExternalTaskId))

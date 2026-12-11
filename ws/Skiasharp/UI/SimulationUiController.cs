@@ -56,6 +56,14 @@ namespace WarehouseGridSimulation.Skia.UI
         public bool IsEnginePaused => _app.Status.IsPaused;
         public ISortingTaskManager SortingTaskManager => _app.SortingTaskManager;
 
+        public float SortingLoadingDuration => _app.SortingTaskManager?.DefaultLoadingDuration ?? 2.0f;
+        public float SortingUnloadingDuration => _app.SortingTaskManager?.DefaultUnloadingDuration ?? 2.0f;
+
+        public void SetSortingStationDurations(float loadingSeconds, float unloadingSeconds)
+        {
+            _app.SortingTaskManager?.SetStationDurations(loadingSeconds, unloadingSeconds);
+        }
+
         public SimulationUiController(SimulationApp app, ISingleRobotView singleRobotView, IMultiRobotView multiRobotView, IUserNotificationSink notifications)
         {
             // 初始化界面交互协调器。
@@ -147,12 +155,12 @@ namespace WarehouseGridSimulation.Skia.UI
         public void StartSingleNavigation() => _singleRobotPresenter.HandleStartNavigation();
         public void CancelSingleNavigation() => _singleRobotPresenter.HandleCancelNavigation();
 
-        public void LoadMapFromJson(string json, int defaultRobotCount = 5)
+        public void LoadMapFromJson(string json, int defaultRobotCount = 5, string mapName = null)
         {
             // 加载新地图并清除旧仿真会话关联的界面状态，同时保持当前仿真模式不变。
-            // json: 待加载地图的 JSON 文本; defaultRobotCount: 多机或分拣模式下的默认机器人数。
+            // json: 待加载地图的 JSON 文本; defaultRobotCount: 多机或分拣模式下的默认机器人数; mapName: 可选的覆盖地图名称。
             var currentMode = CurrentMode;
-            _app.LoadMapFromJson(json);
+            _app.LoadMapFromJson(json, mapName);
             _app.SortingTaskManager?.Reset();
             _isManualForwardActive = false;
             _isManualTurnLeftActive = false;

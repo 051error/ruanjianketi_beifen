@@ -50,11 +50,16 @@ namespace WarehouseGridSimulation.Skia.Forms
             try
             {
                 int robotCount = GetSelectedRobotCount();
-                _uiController.LoadMapFromJson(File.ReadAllText(dialog.FileName), robotCount);
+                string mapName = Path.GetFileNameWithoutExtension(dialog.FileName);
+                _uiController.LoadMapFromJson(File.ReadAllText(dialog.FileName), robotCount, mapName);
                 UpdateModeControlsLayout();
                 UpdateManualControlButtons();
                 UpdateSortingManualControlButtons();
                 _renderer?.ResetSmoothPoses();
+                if (_numSortingLoadingTime != null && _numSortingUnloadingTime != null)
+                {
+                    _uiController.SetSortingStationDurations((float)_numSortingLoadingTime.Value, (float)_numSortingUnloadingTime.Value);
+                }
                 if (_uiController.CurrentMode == SimulationMode.Sorting)
                 {
                     UpdateRobotStatusList(true);
@@ -698,6 +703,15 @@ namespace WarehouseGridSimulation.Skia.Forms
             if (keyData == Keys.R) { _uiController.ResetEngine(); return true; }
             if (keyData == Keys.T) { _uiController.CreateRandomTask(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void OnSortingStationDurationsChanged(object sender, EventArgs e)
+        {
+            // 响应用户修改上货/卸货等待时长输入并热同步到分拣任务管理器。
+            if (_numSortingLoadingTime == null || _numSortingUnloadingTime == null) return;
+            float loading = (float)_numSortingLoadingTime.Value;
+            float unloading = (float)_numSortingUnloadingTime.Value;
+            _uiController.SetSortingStationDurations(loading, unloading);
         }
     }
 }

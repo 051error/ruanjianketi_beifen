@@ -17,6 +17,7 @@ namespace WarehouseGridSimulation.Wes.Models
         public string ErrorMessage { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+        public DateTime? ArrivedAtPickAt { get; set; }
 
         public WesTask() { }
 

@@ -5944,6 +5944,89 @@ namespace WarehouseGridSimulation.Tests
             }
         }
 
+        // 场景 153：验证 GridMap.Name 属性读取、JSON 加载与文件加载时的地图名支持
+        [TestMethod]
+        public void Scenario153_MapNamePropertyAndLoadingSupport()
+        {
+            // 验证默认地图、JSON 字符串以及文件路径加载时均准确获取地图名称。
+            var (defaultMap, defaultData) = MapLoader.CreateDefaultWarehouseMap();
+            Assert.AreEqual("Warehouse30x30CleanMap", defaultMap.Name);
+            Assert.AreEqual("Warehouse30x30CleanMap", defaultData.Name);
+
+            // 验证从 JSON 文本加载自定义名称
+            string json = "{\"Name\":\"CustomWarehouseMap\",\"Width\":10,\"Height\":10,\"CellSizeMeters\":0.55}";
+            var (jsonMap, jsonData) = MapLoader.LoadFromJson(json);
+            Assert.AreEqual("CustomWarehouseMap", jsonMap.Name);
+            Assert.AreEqual("CustomWarehouseMap", jsonData.Name);
+
+            // 验证 SimulationApp 加载时可指定覆盖地图名
+            var app = new SimulationApp();
+            app.LoadMapFromJson(json, "OverriddenMapName");
+            Assert.AreEqual("OverriddenMapName", app.CurrentMap.Name);
+            Assert.AreEqual("OverriddenMapName", app.CurrentMapData.Name);
+        }
+
+        // 场景 154：验证小车在上货区与卸货区作业时间的独立自定义设置与工位作业倒计时推进
+        [TestMethod]
+        public void Scenario154_CustomizableStationLoadingAndUnloadingDurations()
+        {
+            var manager = new SortingTaskManager();
+
+            // 1. 验证默认值为 2.0 秒
+            Assert.AreEqual(2.0f, manager.DefaultLoadingDuration, 1e-4f, "默认上货作业时长应为 2.0s");
+            Assert.AreEqual(2.0f, manager.DefaultUnloadingDuration, 1e-4f, "默认卸货作业时长应为 2.0s");
+
+            var pick = new Station(1, "上货点-1", StationType.Pick, new GridPoint(10, 10));
+            var drop = new Station(2, "卸货点-1", StationType.Drop, new GridPoint(20, 20));
+
+            // 2. 独立设置不同的浮点时长：上货 1.2s，卸货 3.6s
+            manager.SetStationDurations(1.2f, 3.6f);
+            Assert.AreEqual(1.2f, manager.DefaultLoadingDuration, 1e-4f);
+            Assert.AreEqual(3.6f, manager.DefaultUnloadingDuration, 1e-4f);
+
+            // 3. 新建入队任务应自动继承自定义时长
+            var taskSnapshot = manager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-001", 1, 0.0);
+            Assert.AreEqual(1.2f, taskSnapshot.LoadingDurationRequired, 1e-4f);
+            Assert.AreEqual(3.6f, taskSnapshot.UnloadingDurationRequired, 1e-4f);
+
+            var robot = new SimulatedRobot(1, new GridPoint(10, 10), 0f, 0.55f);
+
+            manager.TryAssignNext(robot.Id, 0.0);
+            manager.Advance(taskSnapshot.TaskId, SortingTaskStatus.MovingToPick, 0.0);
+            manager.Advance(taskSnapshot.TaskId, SortingTaskStatus.Loading, 0.0);
+
+            // 4. 模拟推进上货作业 1.0s (小于 1.2s，尚未装载)
+            manager.TickStationDwell(1.0f, robot, 1.0);
+            Assert.IsFalse(robot.HasCargo, "1.0s < 1.2s 时小车不应完成装货");
+
+            // 再推进 0.3s (累计 1.3s >= 1.2s，完成装载转入送货)
+            manager.TickStationDwell(0.3f, robot, 1.3);
+            Assert.IsTrue(robot.HasCargo, "1.3s >= 1.2s 时小车应成功装载货物");
+            var snapAfterLoad = manager.GetSnapshots().First(t => t.TaskId == taskSnapshot.TaskId);
+            Assert.AreEqual(SortingTaskStatus.MovingToDrop, snapAfterLoad.Status);
+
+            // 5. 模拟小车抵达卸货点
+            var robotAtDrop = new SimulatedRobot(1, new GridPoint(20, 20), 0f, 0.55f) { HasCargo = true };
+            manager.Advance(taskSnapshot.TaskId, SortingTaskStatus.Unloading, 2.0);
+
+            // 推进卸货 3.0s (小于 3.6s，尚未卸载)
+            manager.TickStationDwell(3.0f, robotAtDrop, 5.0);
+            Assert.IsTrue(robotAtDrop.HasCargo, "3.0s < 3.6s 时小车尚未完成卸货");
+
+            // 再推进 0.7s (累计 3.7s >= 3.6s，卸货完成转入终态)
+            manager.TickStationDwell(0.7f, robotAtDrop, 5.7);
+            Assert.IsFalse(robotAtDrop.HasCargo, "3.7s >= 3.6s 时小车应卸下货物");
+            var snapAfterDrop = manager.GetSnapshots().First(t => t.TaskId == taskSnapshot.TaskId);
+            Assert.AreEqual(SortingTaskStatus.Completed, snapAfterDrop.Status);
+
+            // 6. 验证在途任务动态热更新
+            var task2 = manager.Enqueue(pick, drop, CargoType.StandardBox, "SKU-002", 1, 6.0);
+            manager.SetStationDurations(0.8f, 1.5f);
+            var snapUpdated = manager.GetSnapshots().First(t => t.TaskId == task2.TaskId);
+            Assert.AreEqual(0.8f, snapUpdated.LoadingDurationRequired, 1e-4f, "动态修改应立即更新活跃在途任务所需上货时长");
+            Assert.AreEqual(1.5f, snapUpdated.UnloadingDurationRequired, 1e-4f, "动态修改应立即更新活跃在途任务所需卸货时长");
+        }
+
         private sealed class DummyView : WarehouseGridSimulation.Skia.UI.Presentation.IMultiRobotView
         {
             public void ShowStatus(WarehouseGridSimulation.Skia.UI.Presentation.UiStatus status) { }
