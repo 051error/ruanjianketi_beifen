@@ -8,3 +8,9 @@ obj/
 .vs/
 *.DotSettings.user
 ws/MapEditor/publish/
+
+# Test results & artifacts
+[Tt]est[Rr]esults/
+*.trx
+*.coverage
+
