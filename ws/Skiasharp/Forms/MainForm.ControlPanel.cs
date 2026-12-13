@@ -59,6 +59,8 @@ namespace WarehouseGridSimulation.Skia.Forms
         // 通用参数控制面板控件字段
         private Panel _pnlCommonParams;
         private CheckBox _chkShowPath;
+        private ComboBox _cmbSimulationSpeed;
+        private Label _lblSimulationSpeedStatus;
         private NumericUpDown _numSpeed;
         private TrackBar _trackSpeed;
         private NumericUpDown _numAccel;
@@ -88,6 +90,10 @@ namespace WarehouseGridSimulation.Skia.Forms
         private Button _btnSortingConfirmManual;
         private Button _btnSortingExitManual;
         private Label _lblSortingInfo;
+        private ComboBox _cmbSortingSimulationSpeed;
+        private Label _lblSortingSimulationSpeedStatus;
+        private CheckBox _chkSimulationTimeDispatch;
+        private NumericUpDown _numSimulationTimeDispatchInterval;
 
         // 分拣模式 - 运动参数分页子选项卡控件
         private TabControl _tabDynamicsSub;
@@ -622,6 +628,31 @@ namespace WarehouseGridSimulation.Skia.Forms
             _pnlCommonParams.Controls.Add(_chkShowPath);
             cY += 28;
 
+            var lblSimulationSpeed = new Label();
+            lblSimulationSpeed.Text = "仿真倍率:";
+            lblSimulationSpeed.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblSimulationSpeed.Location = new Point(8, cY);
+            lblSimulationSpeed.Size = new Size(125, 22);
+            _pnlCommonParams.Controls.Add(lblSimulationSpeed);
+
+            _cmbSimulationSpeed = new ComboBox();
+            _cmbSimulationSpeed.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbSimulationSpeed.Items.AddRange(new object[] { "1×", "2×", "5×" });
+            _cmbSimulationSpeed.SelectedIndex = 0;
+            _cmbSimulationSpeed.Location = new Point(140, cY - 2);
+            _cmbSimulationSpeed.Size = new Size(155, 24);
+            _cmbSimulationSpeed.SelectedIndexChanged += OnSimulationSpeedSelectedIndexChanged;
+            _pnlCommonParams.Controls.Add(_cmbSimulationSpeed);
+
+            _lblSimulationSpeedStatus = new Label();
+            _lblSimulationSpeedStatus.Text = "实际倍率: 1×";
+            _lblSimulationSpeedStatus.Font = new Font("Microsoft YaHei", 8f);
+            _lblSimulationSpeedStatus.ForeColor = Color.FromArgb(70, 100, 130);
+            _lblSimulationSpeedStatus.Location = new Point(140, cY + 20);
+            _lblSimulationSpeedStatus.Size = new Size(155, 18);
+            _pnlCommonParams.Controls.Add(_lblSimulationSpeedStatus);
+            cY += 42;
+
             _pnlCommonParams.Controls.Add(CreateHorizontalSeparator(cY, 304));
             cY += 12;
 
@@ -755,7 +786,7 @@ namespace WarehouseGridSimulation.Skia.Forms
             // 上半部分：分功能分页 TabControl
             _tabSortingUpper = new TabControl();
             _tabSortingUpper.Location = new Point(8, 0);
-            _tabSortingUpper.Size = new Size(322, 290);
+            _tabSortingUpper.Size = new Size(322, 330);
             _tabSortingUpper.Font = new Font("Microsoft YaHei", 9f, FontStyle.Bold);
             _tabSortingUpper.ItemSize = new Size(155, 26);
             _tabSortingUpper.SizeMode = TabSizeMode.Fixed;
@@ -838,20 +869,48 @@ namespace WarehouseGridSimulation.Skia.Forms
                 _skiaCanvas?.Invalidate();
             };
             _tabSortingDispatch.Controls.Add(_chkSortingShowTargetLines);
+            y += 26;
 
             _chkSortingEndlessMode = new CheckBox();
             _chkSortingEndlessMode.Text = "持续协同巡航";
             _chkSortingEndlessMode.Font = new Font("Microsoft YaHei", 8.5f);
             _chkSortingEndlessMode.Checked = true;
             _chkSortingEndlessMode.ForeColor = Color.FromArgb(180, 80, 0);
-            _chkSortingEndlessMode.Location = new Point(150, y);
-            _chkSortingEndlessMode.Size = new Size(146, 22);
+            _chkSortingEndlessMode.Location = new Point(6, 0);
+            _chkSortingEndlessMode.Size = new Size(180, 22);
             _chkSortingEndlessMode.CheckedChanged += delegate
             {
                 _uiController.SetEndlessMode(_chkSortingEndlessMode.Checked);
             };
             _tabSortingDispatch.Controls.Add(_chkSortingEndlessMode);
-            y += 26;
+            _chkSortingEndlessMode.Visible = false;
+            y += 0;
+
+            var lblSortingSimulationSpeed = new Label();
+            lblSortingSimulationSpeed.Text = "仿真倍率:";
+            lblSortingSimulationSpeed.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblSortingSimulationSpeed.Location = new Point(6, y + 2);
+            lblSortingSimulationSpeed.Size = new Size(65, 20);
+            _tabSortingDispatch.Controls.Add(lblSortingSimulationSpeed);
+
+            _cmbSortingSimulationSpeed = new ComboBox();
+            _cmbSortingSimulationSpeed.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbSortingSimulationSpeed.Items.AddRange(new object[] { "1×", "2×", "5×" });
+            _cmbSortingSimulationSpeed.SelectedIndex = 0;
+            _cmbSortingSimulationSpeed.Location = new Point(73, y);
+            _cmbSortingSimulationSpeed.Size = new Size(72, 24);
+            _cmbSortingSimulationSpeed.SelectedIndexChanged += OnSortingSimulationSpeedSelectedIndexChanged;
+            _tabSortingDispatch.Controls.Add(_cmbSortingSimulationSpeed);
+
+            _lblSortingSimulationSpeedStatus = new Label();
+            _lblSortingSimulationSpeedStatus.Text = "实际: 1×";
+            _lblSortingSimulationSpeedStatus.Font = new Font("Microsoft YaHei", 8f);
+            _lblSortingSimulationSpeedStatus.ForeColor = Color.FromArgb(70, 100, 130);
+            _lblSortingSimulationSpeedStatus.Location = new Point(154, y + 3);
+            _lblSortingSimulationSpeedStatus.Size = new Size(142, 20);
+            _lblSortingSimulationSpeedStatus.AutoEllipsis = true;
+            _tabSortingDispatch.Controls.Add(_lblSortingSimulationSpeedStatus);
+            y += 28;
 
             _tabSortingDispatch.Controls.Add(CreateHorizontalSeparator(y, 290, 6));
             y += 8;
@@ -967,6 +1026,44 @@ namespace WarehouseGridSimulation.Skia.Forms
             pnlStationDurations.Controls.Add(_numSortingUnloadingTime);
 
             _tabSortingDispatch.Controls.Add(pnlStationDurations);
+            y += 28;
+
+            _chkSimulationTimeDispatch = new CheckBox();
+            _chkSimulationTimeDispatch.Text = "仿真投放";
+            _chkSimulationTimeDispatch.Font = new Font("Microsoft YaHei", 8.5f);
+            _chkSimulationTimeDispatch.Location = new Point(6, y);
+            _chkSimulationTimeDispatch.Size = new Size(80, 22);
+            _chkSimulationTimeDispatch.CheckedChanged += OnSimulationTimeDispatchChanged;
+            _tabSortingDispatch.Controls.Add(_chkSimulationTimeDispatch);
+
+            var lblSimulationDispatchInterval = new Label();
+            lblSimulationDispatchInterval.Text = "间隔：";
+            lblSimulationDispatchInterval.Font = new Font("Microsoft YaHei", 8.5f, FontStyle.Bold);
+            lblSimulationDispatchInterval.Location = new Point(86, y + 2);
+            lblSimulationDispatchInterval.Size = new Size(46, 20);
+            _tabSortingDispatch.Controls.Add(lblSimulationDispatchInterval);
+
+            _numSimulationTimeDispatchInterval = new NumericUpDown();
+            _numSimulationTimeDispatchInterval.DecimalPlaces = 1;
+            _numSimulationTimeDispatchInterval.Minimum = 0.5m;
+            _numSimulationTimeDispatchInterval.Maximum = 60m;
+            _numSimulationTimeDispatchInterval.Increment = 0.5m;
+            _numSimulationTimeDispatchInterval.Value = 2.5m;
+            _numSimulationTimeDispatchInterval.Location = new Point(134, y);
+            _numSimulationTimeDispatchInterval.Size = new Size(58, 22);
+            _numSimulationTimeDispatchInterval.ValueChanged += OnSimulationTimeDispatchChanged;
+            _tabSortingDispatch.Controls.Add(_numSimulationTimeDispatchInterval);
+
+            var lblSimulationDispatchUnit = new Label();
+            lblSimulationDispatchUnit.Text = "秒/单";
+            lblSimulationDispatchUnit.Font = new Font("Microsoft YaHei", 8.5f);
+            lblSimulationDispatchUnit.Location = new Point(198, y + 2);
+            lblSimulationDispatchUnit.Size = new Size(48, 20);
+            _tabSortingDispatch.Controls.Add(lblSimulationDispatchUnit);
+            y += 28;
+
+            _chkSortingEndlessMode.Location = new Point(6, y);
+            _chkSortingEndlessMode.Visible = true;
             y += 28;
 
             _btnSortingConfirmManual = new Button();
@@ -1515,16 +1612,7 @@ namespace WarehouseGridSimulation.Skia.Forms
                 currentY = _pnlSortingWhcaParams.Bottom + 6;
             }
 
-            if (_btnSortingConfirmManual != null && _btnSortingExitManual != null)
-            {
-                _btnSortingConfirmManual.Top = currentY;
-                _btnSortingExitManual.Top = currentY;
-                currentY = _btnSortingConfirmManual.Bottom + 6;
-            }
-            if (_lblSortingInfo != null)
-            {
-                _lblSortingInfo.Top = currentY;
-            }
+            // 两种算法参数面板高度一致，后续控件保持创建时的固定位置以避免覆盖投放与巡航控件。
         }
 
         private void UpdateSortingModeLayout()

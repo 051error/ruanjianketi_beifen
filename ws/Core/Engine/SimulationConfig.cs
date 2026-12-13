@@ -13,6 +13,16 @@ namespace WarehouseGridSimulation.Core.Engine
         public float FixedDeltaTime { get; set; } = 0.1f;
 
         /// <summary>
+        /// 用户请求的仿真时间倍率，仅改变物理 Tick 的墙钟执行频率。
+        /// </summary>
+        public float RequestedSpeedMultiplier { get; set; } = 1f;
+
+        /// <summary>
+        /// 引擎根据规划背压计算出的实际仿真时间倍率。
+        /// </summary>
+        public float EffectiveSpeedMultiplier { get; internal set; } = 1f;
+
+        /// <summary>
         /// 发生独立碰撞时是否自动暂停仿真。
         /// </summary>
         public bool AutoPauseOnCollision { get; set; } = true;

@@ -57,6 +57,10 @@ namespace WarehouseGridSimulation.Skia.UI
         public bool IsEngineRunning => _app.Status.IsRunning;
         public bool IsEnginePaused => _app.Status.IsPaused;
         public ISortingTaskManager SortingTaskManager => _app.SortingTaskManager;
+        public float RequestedSpeedMultiplier => _app.Status.RequestedSpeedMultiplier;
+        public float EffectiveSpeedMultiplier => _app.Status.EffectiveSpeedMultiplier;
+        public string SpeedLimitReason => _app.Status.SpeedLimitReason;
+        public void SetSimulationSpeedMultiplier(float multiplier) => _app.SetSimulationSpeedMultiplier(multiplier);
 
         public float SortingLoadingDuration => _app.SortingTaskManager?.DefaultLoadingDuration ?? 2.0f;
         public float SortingUnloadingDuration => _app.SortingTaskManager?.DefaultUnloadingDuration ?? 2.0f;

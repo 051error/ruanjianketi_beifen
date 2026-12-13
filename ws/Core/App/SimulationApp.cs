@@ -22,6 +22,12 @@ namespace WarehouseGridSimulation.Core.App
         private long _engineGeneration;
         private bool _backgroundWorkerEnabled;
         private ThreeGridDelayReleaseMode _delayReleaseMode = ThreeGridDelayReleaseMode.RetainPreviousGridOnDestination;
+        private bool _simulationTimeDispatchEnabled;
+        private double _simulationTimeDispatchIntervalSeconds = 2.5;
+        private double _nextSimulationTimeDispatchAt;
+        private int _simulationTimeDispatchedCount;
+        private int _simulationTimePickRoundRobinIndex;
+        private int _simulationTimeDropRoundRobinIndex;
 
         public SimulationSessionManager SessionManager { get; } = new SimulationSessionManager();
         public FleetCoordinationService CoordinationService { get; } = new FleetCoordinationService();
@@ -31,7 +37,14 @@ namespace WarehouseGridSimulation.Core.App
         public GridMap CurrentMap => _engine?.Map;
         public MapData CurrentMapData { get; private set; }
         public SimulationSnapshot CurrentSnapshot => _engine?.LatestSnapshot ?? _engine?.BuildSnapshot();
-        public SimulationStatus Status => new SimulationStatus(_engine?.IsRunning ?? false, _engine?.IsPaused ?? false, _engine?.Config?.FixedDeltaTime ?? 0.1f, _engineGeneration);
+        public SimulationStatus Status => new SimulationStatus(
+            _engine?.IsRunning ?? false,
+            _engine?.IsPaused ?? false,
+            _engine?.Config?.FixedDeltaTime ?? 0.1f,
+            _engine?.Config?.RequestedSpeedMultiplier ?? 1f,
+            _engine?.Config?.EffectiveSpeedMultiplier ?? 1f,
+            _engine?.SpeedLimitReason ?? string.Empty,
+            _engineGeneration);
         public IReadOnlyList<RobotSnapshot> Robots => CurrentSnapshot?.Robots ?? Array.Empty<RobotSnapshot>();
         public int? PrimaryRobotId => Robots.Count > 0 ? Robots[0].Id : null;
 
@@ -78,6 +91,7 @@ namespace WarehouseGridSimulation.Core.App
             _engineGeneration++;
             _engine = SessionManager.CreateEngineWithMap(map, data, _backgroundWorkerEnabled, _delayReleaseMode);
             _engine.SnapshotPublished += OnSnapshotPublished;
+            _engine.SnapshotPublished += OnSimulationTimeDispatchSnapshotPublished;
             _engine.LogEmitted += OnLogEmitted;
             _engine.RobotDestinationReached += OnRobotDestinationReached;
             _engine.SortingCoordinator.NavigationRequested += OnSortingNavigationRequested;
@@ -90,6 +104,34 @@ namespace WarehouseGridSimulation.Core.App
             // 将引擎快照事件转发给应用层订阅者。
             // snapshot: 引擎发布的权威状态快照。
             SnapshotUpdated?.Invoke(snapshot);
+        }
+
+        private void OnSimulationTimeDispatchSnapshotPublished(SimulationSnapshot snapshot)
+        {
+            // 按仿真时间间隔持续创建分拣任务，供容量快进实验使用。
+            // snapshot: 刚发布的权威仿真状态快照。
+            if (!_simulationTimeDispatchEnabled || CurrentMode != SimulationMode.Sorting || snapshot == null) return;
+            if (snapshot.SimulationTime + 0.0001f < _nextSimulationTimeDispatchAt) return;
+
+            var picks = CurrentMap?.PickStations.OrderBy(station => station.Id).ToList();
+            var drops = CurrentMap?.DropStations.OrderBy(station => station.Id).ToList();
+            if (picks == null || picks.Count == 0 || drops == null || drops.Count == 0) return;
+            var pick = picks[_simulationTimePickRoundRobinIndex % picks.Count];
+            var drop = drops[_simulationTimeDropRoundRobinIndex % drops.Count];
+            if (pick.Id == drop.Id && drops.Count > 1)
+            {
+                _simulationTimeDropRoundRobinIndex++;
+                drop = drops[_simulationTimeDropRoundRobinIndex % drops.Count];
+            }
+            string taskId = $"SIM-TIME-{_simulationTimeDispatchedCount + 1:D8}";
+            _nextSimulationTimeDispatchAt += _simulationTimeDispatchIntervalSeconds;
+            var result = HandleExternalCreateTask(pick.Name, drop.Name, taskId);
+            if (result.Success)
+            {
+                _simulationTimeDispatchedCount++;
+                _simulationTimePickRoundRobinIndex++;
+                _simulationTimeDropRoundRobinIndex++;
+            }
         }
 
         private void OnLogEmitted(string message)
@@ -468,6 +510,30 @@ namespace WarehouseGridSimulation.Core.App
         {
             // 清空当前会话的碰撞统计信息。
             _engine?.ResetCollisionStats();
+        }
+
+        public void SetSimulationTimeDispatch(bool enabled, double intervalSeconds = 2.5)
+        {
+            // 启用或关闭按仿真时间自动投放分拣任务的容量测试模式。
+            // enabled: 是否启用仿真时钟投放；intervalSeconds: 两次任务投放之间的仿真秒数。
+            _simulationTimeDispatchEnabled = enabled;
+            _simulationTimeDispatchIntervalSeconds = Math.Max(0.1, intervalSeconds);
+            _nextSimulationTimeDispatchAt = (_engine?.SimulationTime ?? 0.0) + _simulationTimeDispatchIntervalSeconds;
+            _simulationTimePickRoundRobinIndex = 0;
+            _simulationTimeDropRoundRobinIndex = 0;
+            if (!enabled) _simulationTimeDispatchedCount = 0;
+        }
+
+        public int SimulationTimeDispatchedCount => _simulationTimeDispatchedCount;
+
+        public void SetSimulationSpeedMultiplier(float multiplier)
+        {
+            // 设置用户请求的仿真时间倍率，固定物理步长保持不变。
+            // multiplier: 允许的 1×、2× 或 5×墙钟快进倍率。
+            if (_engine == null) return;
+            _engine.Config.RequestedSpeedMultiplier = multiplier is 1f or 2f or 5f ? multiplier : 1f;
+            _engine.Config.EffectiveSpeedMultiplier = _engine.Config.RequestedSpeedMultiplier;
+            _engine.PublishSnapshot();
         }
 
         public void SetDelayReleaseMode(ThreeGridDelayReleaseMode mode)

@@ -361,6 +361,7 @@ namespace WarehouseGridSimulation.Core.Engine
         }
 
         public bool IsNavigationPaused { get; private set; }
+        public string SpeedLimitReason { get; private set; } = string.Empty;
 
         public void PauseNavigation()
         {
@@ -499,7 +500,8 @@ namespace WarehouseGridSimulation.Core.Engine
                 try
                 {
                     float fixedDt = Config.FixedDeltaTime;
-                    double targetIntervalSeconds = fixedDt > 0f ? fixedDt : 0.1;
+                    float effectiveMultiplier = CalculateEffectiveSpeedMultiplier();
+                    double targetIntervalSeconds = fixedDt > 0f ? fixedDt / effectiveMultiplier : 0.1;
 
                     // 若处于未启动或暂停状态，安全挂起等待唤醒信号
                     if (!IsRunning || IsPaused)
@@ -542,6 +544,30 @@ namespace WarehouseGridSimulation.Core.Engine
                     Thread.Sleep(50);
                 }
             }
+        }
+
+        private float CalculateEffectiveSpeedMultiplier()
+        {
+            // 根据规划队列和死锁状态计算安全的实际物理快进倍率。
+            float requested = Config.RequestedSpeedMultiplier;
+            if (requested != 1f && requested != 2f && requested != 5f) requested = 1f;
+
+            float effective = requested;
+            string reason = string.Empty;
+            if (LatestDeadlockReport?.IsDeadlockActive == true)
+            {
+                effective = 1f;
+                reason = "死锁恢复中";
+            }
+            else if (RcsPlanningDispatcher.Default.PendingQueueCount > 0)
+            {
+                effective = Math.Min(effective, 2f);
+                if (effective < requested) reason = "规划队列处理中";
+            }
+
+            Config.EffectiveSpeedMultiplier = effective;
+            SpeedLimitReason = reason;
+            return effective;
         }
 
         public void Dispose()

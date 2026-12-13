@@ -143,6 +143,82 @@ namespace WarehouseGridSimulation.Tests
         }
 
         [TestMethod]
+        public void SimulationSpeedMultiplier_UsesAllowedValuesAndPreservesFixedStep()
+        {
+            // 验证仿真倍率仅接受预设值且不修改固定物理步长。
+            var app = new SimulationApp();
+            float fixedStep = app.Status.FixedDeltaTime;
+
+            app.SetSimulationSpeedMultiplier(5f);
+            Assert.AreEqual(5f, app.Status.RequestedSpeedMultiplier);
+            Assert.AreEqual(fixedStep, app.Status.FixedDeltaTime);
+
+            app.SetSimulationSpeedMultiplier(3f);
+            Assert.AreEqual(1f, app.Status.RequestedSpeedMultiplier, "非预设倍率必须安全回退为 1×");
+            Assert.AreEqual(fixedStep, app.Status.FixedDeltaTime);
+        }
+
+        [TestMethod]
+        public void SimulationTimeDispatch_CreatesTasksAtFixedSimulationIntervals()
+        {
+            // 验证容量测试投放器只在达到指定仿真时间间隔后创建新任务。
+            var app = new SimulationApp();
+            app.SetBackgroundWorkerEnabled(false);
+            app.CurrentMode = SimulationMode.Sorting;
+            app.Engine.SortingCoordinator.SetEnabled(true);
+            app.SetSimulationTimeDispatch(true, 2.5);
+
+            app.RunHeadless(24);
+            Assert.AreEqual(0, app.SimulationTimeDispatchedCount);
+            app.RunHeadless(1);
+            Assert.AreEqual(1, app.SimulationTimeDispatchedCount);
+            app.RunHeadless(25);
+            Assert.AreEqual(2, app.SimulationTimeDispatchedCount);
+
+            app.SetSimulationTimeDispatch(false);
+            app.RunHeadless(50);
+            Assert.AreEqual(0, app.SimulationTimeDispatchedCount, "关闭投放器后统计与任务投放必须停止");
+        }
+
+        [TestMethod]
+        public void SimulationTimeDispatch_RoundRobinsAcrossMultiplePickStations()
+        {
+            // 验证仿真时间投放会在多个上货口和卸货口之间轮询创建任务。
+            string mapJson = @"{
+                ""Name"": ""MultiPickDispatch"",
+                ""Width"": 20,
+                ""Height"": 20,
+                ""CellSizeMeters"": 0.55,
+                ""Obstacles"": [],
+                ""Stations"": [
+                    { ""Id"": 1, ""Name"": ""上货区-A"", ""Type"": ""Pick"", ""X"": 5, ""Y"": 15 },
+                    { ""Id"": 2, ""Name"": ""上货区-B"", ""Type"": ""Pick"", ""X"": 14, ""Y"": 15 },
+                    { ""Id"": 3, ""Name"": ""卸货区-A"", ""Type"": ""Drop"", ""X"": 3, ""Y"": 3 },
+                    { ""Id"": 4, ""Name"": ""卸货区-B"", ""Type"": ""Drop"", ""X"": 16, ""Y"": 3 },
+                    { ""Id"": 5, ""Name"": ""等待位-A"", ""Type"": ""Waiting"", ""X"": 4, ""Y"": 15 },
+                    { ""Id"": 6, ""Name"": ""等待位-B"", ""Type"": ""Waiting"", ""X"": 13, ""Y"": 15 }
+                ],
+                ""InitialRobots"": []
+            }";
+            var app = new SimulationApp();
+            app.SetBackgroundWorkerEnabled(false);
+            app.LoadMapFromJson(mapJson);
+            app.CurrentMode = SimulationMode.Sorting;
+            app.Engine.SortingCoordinator.SetEnabled(true);
+            app.SetSimulationTimeDispatch(true, 0.5);
+
+            app.RunHeadless(20);
+            var tasks = app.SortingTaskManager.GetSnapshots()
+                .Where(task => task.ExternalTaskId.StartsWith("SIM-TIME-"))
+                .OrderBy(task => task.ExternalTaskId)
+                .ToList();
+
+            Assert.AreEqual(4, tasks.Count);
+            CollectionAssert.AreEqual(new[] { "上货区-A", "上货区-B", "上货区-A", "上货区-B" }, tasks.Select(task => task.PickStationName).ToArray());
+            CollectionAssert.AreEqual(new[] { "卸货区-A", "卸货区-B", "卸货区-A", "卸货区-B" }, tasks.Select(task => task.DropStationName).ToArray());
+        }
+
+        [TestMethod]
         public void Scenario67_ResetRestoresAllMapDefinedRobots()
         {
             // 验证单机复位后机群恢复为地图定义的初始机器人。

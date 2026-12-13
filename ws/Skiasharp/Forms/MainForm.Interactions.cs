@@ -525,6 +525,52 @@ namespace WarehouseGridSimulation.Skia.Forms
             _skiaCanvas?.Invalidate();
         }
 
+        private void OnSortingSimulationSpeedSelectedIndexChanged(object sender, EventArgs e)
+        {
+            // 将分拣模式倍率选择同步至全局仿真时钟和渲染刷新频率。
+            float multiplier = _cmbSortingSimulationSpeed?.SelectedIndex switch
+            {
+                1 => 2f,
+                2 => 5f,
+                _ => 1f
+            };
+            _uiController.SetSimulationSpeedMultiplier(multiplier);
+            if (_cmbSimulationSpeed != null && _cmbSimulationSpeed.SelectedIndex != _cmbSortingSimulationSpeed.SelectedIndex)
+            {
+                _cmbSimulationSpeed.SelectedIndex = _cmbSortingSimulationSpeed.SelectedIndex;
+            }
+        }
+
+        private void OnSimulationTimeDispatchChanged(object sender, EventArgs e)
+        {
+            // 将分拣容量实验的仿真时钟投放设置同步至应用门面。
+            bool enabled = _chkSimulationTimeDispatch?.Checked ?? false;
+            double interval = (double)(_numSimulationTimeDispatchInterval?.Value ?? 2.5m);
+            _app.SetSimulationTimeDispatch(enabled, interval);
+        }
+
+        private void OnSimulationSpeedSelectedIndexChanged(object sender, EventArgs e)
+        {
+            // 将倍率选择写入仿真引擎并同步渲染刷新上限。
+            float multiplier = _cmbSimulationSpeed?.SelectedIndex switch
+            {
+                1 => 2f,
+                2 => 5f,
+                _ => 1f
+            };
+            _uiController.SetSimulationSpeedMultiplier(multiplier);
+            if (_cmbSortingSimulationSpeed != null && _cmbSortingSimulationSpeed.SelectedIndex != _cmbSimulationSpeed.SelectedIndex)
+            {
+                _cmbSortingSimulationSpeed.SelectedIndex = _cmbSimulationSpeed.SelectedIndex;
+            }
+            _renderTimer.Interval = multiplier switch
+            {
+                2f => 33,
+                5f => 50,
+                _ => 16
+            };
+        }
+
         private void OnNumSpeedValueChanged(object sender, EventArgs e)
         {
             // 同步线速度输入和机器人配置。

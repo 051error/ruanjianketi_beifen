@@ -35,6 +35,9 @@ namespace WarehouseGridSimulation.Core.App
         bool IsRunning,
         bool IsPaused,
         float FixedDeltaTime,
+        float RequestedSpeedMultiplier,
+        float EffectiveSpeedMultiplier,
+        string SpeedLimitReason,
         long EngineGeneration);
 
     /// <summary>

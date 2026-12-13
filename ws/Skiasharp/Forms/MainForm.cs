@@ -32,6 +32,8 @@ namespace WarehouseGridSimulation.Skia.Forms
         private SkiaCanvasControl _skiaCanvas;
         private double _lastPaintSeconds = -1.0;
         private double _averageFrameSeconds;
+        private double _lastSortingTaskListRefreshSeconds;
+        private double _lastRobotStatusRefreshSeconds;
         private float _renderFps;
 
         public MainForm()
@@ -170,10 +172,34 @@ namespace WarehouseGridSimulation.Skia.Forms
         {
             // 推进界面交互状态并请求下一帧窗口重绘。
             _uiController.MaintainFrameState();
+            if (_lblSimulationSpeedStatus != null)
+            {
+                string reason = _uiController.SpeedLimitReason;
+                _lblSimulationSpeedStatus.Text = string.IsNullOrEmpty(reason)
+                    ? $"实际倍率: {_uiController.EffectiveSpeedMultiplier:0}×"
+                    : $"实际倍率: {_uiController.EffectiveSpeedMultiplier:0}×（{reason}）";
+            }
+            if (_lblSortingSimulationSpeedStatus != null)
+            {
+                string reason = _uiController.SpeedLimitReason;
+                _lblSortingSimulationSpeedStatus.Text = string.IsNullOrEmpty(reason)
+                    ? $"实际: {_uiController.EffectiveSpeedMultiplier:0}×"
+                    : $"实际: {_uiController.EffectiveSpeedMultiplier:0}×（{reason}）";
+            }
             UpdateManualControlButtons();
             UpdateSortingManualControlButtons();
-            UpdateRobotStatusList();
-            UpdateSortingTaskList();
+            double uiRefreshInterval = _uiController.EffectiveSpeedMultiplier >= 5f ? 0.5 : 0.25;
+            double now = _stopwatch.Elapsed.TotalSeconds;
+            if (now - _lastRobotStatusRefreshSeconds >= uiRefreshInterval)
+            {
+                _lastRobotStatusRefreshSeconds = now;
+                UpdateRobotStatusList();
+            }
+            if (now - _lastSortingTaskListRefreshSeconds >= uiRefreshInterval)
+            {
+                _lastSortingTaskListRefreshSeconds = now;
+                UpdateSortingTaskList();
+            }
             _skiaCanvas?.Invalidate();
         }
 
@@ -231,7 +257,8 @@ namespace WarehouseGridSimulation.Skia.Forms
             double currentWallClock = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
             double timeSinceSnapshot = Math.Max(0.0, currentWallClock - snapshot.WallClockTimeSeconds);
             float fixedDt = _app.Status.FixedDeltaTime;
-            return fixedDt > 0f ? (float)Math.Clamp(timeSinceSnapshot / fixedDt, 0.0, 1.0) : 1f;
+            float effectiveMultiplier = Math.Max(1f, _app.Status.EffectiveSpeedMultiplier);
+            return fixedDt > 0f ? (float)Math.Clamp(timeSinceSnapshot / (fixedDt / effectiveMultiplier), 0.0, 1.0) : 1f;
         }
     }
 }
